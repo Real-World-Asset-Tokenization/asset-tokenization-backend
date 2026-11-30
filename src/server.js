@@ -1,3 +1,5 @@
+// Must be first: services read BLOCKCHAIN_RPC_URL / DEPLOYER_PRIVATE_KEY when they are imported.
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
