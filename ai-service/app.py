@@ -5,7 +5,7 @@ from werkzeug.utils import secure_filename
 import uuid
 import sys
 import json
-from cloudinary_helper import upload_to_cloudinary, upload_image, upload_document
+from b2_helper import upload_to_b2, upload_image, upload_document
 
 # Try to import AI libraries with error handling
 try:
@@ -926,7 +926,7 @@ def ocr():
                 print(f"File size: {os.path.getsize(filepath)} bytes")
                 uploaded_files.append(filepath)
                 
-                # Use EasyOCR as primary method BEFORE uploading to Cloudinary
+                # Use EasyOCR as primary method BEFORE uploading to B2
                 if AI_AVAILABLE and reader:
                     try:
                         print(f"Starting OCR for file: {filepath}")
@@ -940,10 +940,10 @@ def ocr():
                         import traceback
                         traceback.print_exc()
                 
-                # Upload to Cloudinary AFTER OCR (this will delete the file)
-                cloudinary_result = upload_image(filepath, 'kyc-ocr-temp')
-                if cloudinary_result['success']:
-                    print(f"Uploaded to Cloudinary: {cloudinary_result['url']}")
+                # Upload to B2 AFTER OCR (this will delete the file)
+                b2_result = upload_image(filepath, 'kyc-ocr-temp')
+                if b2_result['success']:
+                    print(f"Uploaded to B2: {b2_result['url']}")
         
         full_text = full_text.strip()
         
@@ -1039,7 +1039,7 @@ def face_verify():
         
         try:
             if AI_AVAILABLE:
-                # Perform face verification using DeepFace BEFORE uploading to Cloudinary
+                # Perform face verification using DeepFace BEFORE uploading to B2
                 verification = DeepFace.verify(
                     img1_path=selfie_path,
                     img2_path=doc_path,
@@ -1086,14 +1086,14 @@ def face_verify():
                     'note': 'Mock data - AI libraries not available'
                 }
             
-            # Upload to Cloudinary AFTER processing (this will delete the files)
-            selfie_cloudinary = upload_image(selfie_path, 'kyc-face-verify')
-            doc_cloudinary = upload_image(doc_path, 'kyc-face-verify')
+            # Upload to B2 AFTER processing (this will delete the files)
+            selfie_b2 = upload_image(selfie_path, 'kyc-face-verify')
+            doc_b2 = upload_image(doc_path, 'kyc-face-verify')
             
-            # Update result with Cloudinary URLs if available
+            # Update result with B2 URLs if available
             if result['success'] and 'data' in result:
-                result['data']['selfieUrl'] = selfie_cloudinary.get('url') if selfie_cloudinary.get('success') else None
-                result['data']['documentUrl'] = doc_cloudinary.get('url') if doc_cloudinary.get('success') else None
+                result['data']['selfieUrl'] = selfie_b2.get('url') if selfie_b2.get('success') else None
+                result['data']['documentUrl'] = doc_b2.get('url') if doc_b2.get('success') else None
             
             return jsonify(result), 200
         except Exception as e:
@@ -1125,7 +1125,7 @@ def detect_forgery():
         
         try:
             if AI_AVAILABLE:
-                # Perform forgery detection using OpenCV BEFORE uploading to Cloudinary
+                # Perform forgery detection using OpenCV BEFORE uploading to B2
                 forgery_result = detect_document_forgery(filepath)
                 
                 result = {
@@ -1145,8 +1145,8 @@ def detect_forgery():
                     'note': 'Mock data - AI libraries not available'
                 }
             
-            # Upload to Cloudinary AFTER processing (this will delete the file)
-            cloudinary_result = upload_image(filepath, 'kyc-forgery-detection')
+            # Upload to B2 AFTER processing (this will delete the file)
+            b2_result = upload_image(filepath, 'kyc-forgery-detection')
             
             return jsonify(result), 200
         except Exception as e:
@@ -1176,7 +1176,7 @@ def asset_ocr():
         
         try:
             if AI_AVAILABLE and reader:
-                # Perform OCR using EasyOCR BEFORE uploading to Cloudinary
+                # Perform OCR using EasyOCR BEFORE uploading to B2
                 ocr_result = reader.readtext(filepath)
                 
                 # Combine all detected text
@@ -1207,12 +1207,12 @@ def asset_ocr():
                     'note': 'Mock data - AI libraries not available'
                 }
             
-            # Upload to Cloudinary AFTER processing (this will delete the file)
-            cloudinary_result = upload_document(filepath, 'asset-documents')
+            # Upload to B2 AFTER processing (this will delete the file)
+            b2_result = upload_document(filepath, 'asset-documents')
             
-            # Update result with Cloudinary URL if available
+            # Update result with B2 URL if available
             if result['success'] and 'data' in result:
-                result['documentUrl'] = cloudinary_result.get('url') if cloudinary_result.get('success') else None
+                result['documentUrl'] = b2_result.get('url') if b2_result.get('success') else None
             
             return jsonify(result), 200
         except Exception as e:
@@ -1427,7 +1427,7 @@ def pipeline_asset_verify():
 
         print(f"[Asset Pipeline] COMPLETE — riskScore={risk_result['riskScore']} decision={risk_result['decision']}")
 
-        # Upload processed image to Cloudinary
+        # Upload processed image to B2
         doc_cloud = upload_document(doc_path, 'asset-pipeline-docs')
 
         pipeline_result['documentUrl'] = doc_cloud.get('url') if doc_cloud.get('success') else None
@@ -1692,7 +1692,7 @@ def pipeline_verify():
 
         print(f"[KYC Pipeline] COMPLETE — riskScore={risk_result['riskScore']} decision={risk_result['decision']}")
 
-        # Upload processed images to Cloudinary
+        # Upload processed images to B2
         doc_cloud = upload_image(doc_path, 'kyc-pipeline-docs')
         selfie_cloud = upload_image(selfie_path, 'kyc-pipeline-selfies')
 

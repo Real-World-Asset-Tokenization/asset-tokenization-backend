@@ -12,7 +12,7 @@ import {
   updateKYCStatus,
 } from "../controllers/kycController.js";
 import { protect, authorize } from "../middleware/auth.js";
-import { upload, uploadToCloudinaryMiddleware } from "../middleware/upload.js";
+import { upload, uploadToB2Middleware } from "../middleware/upload.js";
 import KYC from "../models/KYC.js";
 
 const router = express.Router();
@@ -50,7 +50,7 @@ router.post(
   "/upload-document",
   protect,
   upload.single("document"),
-  uploadToCloudinaryMiddleware('kyc-documents'),
+  uploadToB2Middleware('kyc-documents'),
   documentValidation,
   validate,
   uploadDocument
@@ -60,7 +60,7 @@ router.post(
   "/upload-selfie",
   protect,
   upload.single("selfie"),
-  uploadToCloudinaryMiddleware('kyc-selfies'),
+  uploadToB2Middleware('kyc-selfies'),
   uploadSelfie
 );
 
@@ -72,7 +72,7 @@ router.post(
     { name: "document", maxCount: 1 },
     { name: "selfie", maxCount: 1 },
   ]),
-  uploadToCloudinaryMiddleware('kyc-documents'),
+  uploadToB2Middleware('kyc-documents'),
   reuploadKYCDocuments
 );
 

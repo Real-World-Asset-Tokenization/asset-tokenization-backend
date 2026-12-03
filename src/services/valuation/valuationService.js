@@ -1,4 +1,3 @@
-import fs from "fs/promises";
 import mongoose from "mongoose";
 import PropertyValuation from "../../models/PropertyValuation.js";
 import ValuationAuditLog from "../../models/ValuationAuditLog.js";
@@ -186,9 +185,9 @@ export async function submitProposal(input, user, { source = "MANUAL", sourceMet
   const supply = BigInt(state.tokenSupply);
   const document = { reference: reference || undefined };
   if (input.file) {
-    const bytes = await fs.readFile(input.file.path);
+    const bytes = input.file.buffer;
     Object.assign(document, {
-      fileName: input.file.originalname, storedPath: input.file.path,
+      fileName: input.file.originalname, storedPath: input.file.b2Url,
       mimeType: input.file.mimetype, size: input.file.size, hash: hashBytes(bytes),
     });
   } else {
@@ -240,6 +239,9 @@ export async function requestReview(assetId, reason, user) {
 }
 
 export async function listReviewRequests({ status = "OPEN", assetId } = {}) {
+  if (typeof status !== "string" || !["OPEN", "ADDRESSED"].includes(status)) {
+    throw new ValuationError("Invalid review request status");
+  }
   const filter = { status };
   if (assetId) filter.assetId = parseAssetId(assetId);
   return (await ValuationReviewRequest.find(filter).lean()).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));

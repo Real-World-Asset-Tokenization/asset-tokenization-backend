@@ -1,19 +1,18 @@
 // Creates (or resets the password of) an administrator account. Run by an operator; not exposed over HTTP.
 //
-//   npm run admin:create                               -> admin@assettoken.local with a random password
-//   npm run admin:create -- boss@example.com "Name"    -> that email and name, random password
-//   npm run admin:create -- boss@example.com "Name" 'MyPassw0rd!'   -> choose the password yourself
+//   ADMIN_PASSWORD='...' npm run admin:create
+//   ADMIN_PASSWORD='...' npm run admin:create -- boss@example.com "Name"
+//   npm run admin:create -- boss@example.com "Name" 'MyPassw0rd!'
 import "dotenv/config";
-import crypto from "crypto";
 import mongoose from "mongoose";
 import User from "../models/User.js";
 
 const [emailArg, nameArg, passwordArg] = process.argv.slice(2);
 const email = (emailArg || "admin@assettoken.local").toLowerCase();
 const name = nameArg || "Platform Admin";
-const password = passwordArg || crypto.randomBytes(12).toString("base64url");
+const password = passwordArg || process.env.ADMIN_PASSWORD;
 
-if (password.length < 6) {
+if (!password || password.length < 6) {
   console.error("Password must be at least 6 characters");
   process.exit(1);
 }
@@ -33,8 +32,6 @@ try {
 
   console.log(existed ? "Existing account promoted to admin and password reset." : "Admin account created.");
   console.log(`  Email:    ${email}`);
-  console.log(`  Password: ${password}`);
-  console.log("Store the password now; it is not saved anywhere in readable form.");
 } catch (e) {
   console.error(e.message);
   process.exitCode = 1;

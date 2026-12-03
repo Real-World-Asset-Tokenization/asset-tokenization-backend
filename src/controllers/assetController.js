@@ -10,6 +10,7 @@ import { Asset } from "../models/Asset.js";
 import User from "../models/User.js";
 import DocumentHash from "../models/DocumentHash.js";
 import aiService from "../services/aiService.js";
+import b2Service from "../services/b2Service.js";
 import blockchainService from "../services/blockchainService.js";
 import { VerifiedAssetService } from "../services/verifiedAssetService.js";
 import blockchainReconciler from "../services/blockchainReconciliationService.js";
@@ -21,20 +22,40 @@ import ownershipTransferService from "../services/ownershipTransferService.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Helper function to convert local file path to HTTP URL
-const convertToHttpUrl = (filePath) => {
-  if (!filePath) return null;
-  
-  // If it's already an HTTP URL, return as-is
-  if (filePath.startsWith('http://') || filePath.startsWith('https://')) {
-    return filePath;
+// Helper to resolve a stored file reference (b2://, http(s), legacy path)
+// into a client-usable URL.
+const resolveFileUrl = (value) => b2Service.resolveStoredUrl(value);
+
+// Resolve all file references on an asset object in place.
+const resolveAssetFileUrls = async (assetObj) => {
+  if (!assetObj) return assetObj;
+
+  if (assetObj.document) {
+    assetObj.document = await resolveFileUrl(assetObj.document);
   }
-  
-  // Extract filename from local path
-  const filename = path.basename(filePath);
-  
-  // Return HTTP URL
-  return `http://localhost:5001/uploads/${filename}`;
+
+  if (assetObj.documents) {
+    for (const key of Object.keys(assetObj.documents)) {
+      const doc = assetObj.documents[key];
+      if (doc?.url) {
+        doc.url = await resolveFileUrl(doc.url);
+      }
+    }
+  }
+
+  if (Array.isArray(assetObj.images)) {
+    for (const img of assetObj.images) {
+      if (img?.url) {
+        img.url = await resolveFileUrl(img.url);
+      }
+    }
+  }
+
+  if (assetObj.imageUrl) {
+    assetObj.imageUrl = await resolveFileUrl(assetObj.imageUrl);
+  }
+
+  return assetObj;
 };
 
 // The merged Asset model registers this Mongoose model.
@@ -80,8 +101,8 @@ export async function uploadAsset(req, res) {
 
       if (file) {
         documents[field] = {
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         };
       }
     }
@@ -92,8 +113,8 @@ export async function uploadAsset(req, res) {
 
     if (legacyFile && !documents.deed) {
       documents.deed = {
-        url: convertToHttpUrl(legacyFile.path),
-        publicId: legacyFile.filename,
+        url: legacyFile.b2Url,
+        publicId: legacyFile.b2Key,
       };
     }
 
@@ -113,8 +134,8 @@ export async function uploadAsset(req, res) {
       const file = imageFiles[i];
       if (file) {
         images.push({
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         });
       }
     }
@@ -182,7 +203,7 @@ export async function uploadAsset(req, res) {
             Boolean(value),
           ])
         ),
-        images: images.map(img => img.url),
+        images: await Promise.all(images.map(img => resolveFileUrl(img.url))),
         coordinates: asset.coordinates,
       },
     });
@@ -242,13 +263,17 @@ export async function reuploadAssetDocuments(req, res) {
       "certificates",
     ];
 
+    // Keep previous B2 references so replaced objects can be deleted
+    const previousDocs = { ...asset.documents };
+    const previousImages = [...(asset.images || [])];
+
     for (const field of fileFields) {
       const file = req.files?.[field]?.[0];
 
       if (file) {
         documents[field] = {
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         };
       }
     }
@@ -265,8 +290,8 @@ export async function reuploadAssetDocuments(req, res) {
         const file = imageFiles[i];
         if (file) {
           images.push({
-            url: convertToHttpUrl(file.path),
-            publicId: file.filename,
+            url: file.b2Url,
+            publicId: file.b2Key,
           });
         }
       }
@@ -301,6 +326,18 @@ export async function reuploadAssetDocuments(req, res) {
 
     await asset.save();
 
+    // Delete replaced B2 objects (best-effort)
+    for (const field of fileFields) {
+      if (req.files?.[field]?.[0] && previousDocs[field]?.url) {
+        await b2Service.deleteStoredRef(previousDocs[field].url);
+      }
+    }
+    if (imageFiles.length > 0) {
+      for (const img of previousImages) {
+        await b2Service.deleteStoredRef(img?.url);
+      }
+    }
+
     return res.status(200).json({
       success: true,
       message: "Asset documents re-uploaded successfully. Please run verification again.",
@@ -314,7 +351,7 @@ export async function reuploadAssetDocuments(req, res) {
             Boolean(value),
           ])
         ),
-        images: images.map(img => img.url),
+        images: await Promise.all(images.map(img => resolveFileUrl(img.url))),
       },
     });
   } catch (error) {
@@ -368,13 +405,22 @@ export async function verifyAsset(req, res) {
       });
     }
 
-    const documentUrl =
+    const storedDocumentUrl =
       asset.documents?.deed?.url || asset.document;
 
-    if (!documentUrl) {
+    if (!storedDocumentUrl) {
       return res.status(400).json({
         success: false,
         message: "No document found for verification",
+      });
+    }
+
+    // Resolve B2 / legacy references to a fetchable URL
+    const documentUrl = await b2Service.resolveForFetch(storedDocumentUrl);
+    if (!documentUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "Document URL could not be resolved",
       });
     }
 
@@ -536,17 +582,8 @@ export async function getUserAssets(req, res) {
     return res.json({
       success: true,
       data: {
-        assets: assets.map((asset) => {
+        assets: await Promise.all(assets.map(async (asset) => {
           const assetObj = asset.toObject();
-
-          // Convert document URLs to HTTP URLs
-          if (assetObj.documents) {
-            for (const key in assetObj.documents) {
-              if (assetObj.documents[key]?.url) {
-                assetObj.documents[key].url = convertToHttpUrl(assetObj.documents[key].url);
-              }
-            }
-          }
 
           return {
             assetId: asset._id,
@@ -573,17 +610,21 @@ export async function getUserAssets(req, res) {
             rejectionReason: asset.rejectionReason,
             txHash: asset.txHash,
             issuerWallet: asset.issuerWallet,
-            documents: assetObj.documents,
-            images: assetObj.images?.map(img => ({
-              url: convertToHttpUrl(img.url),
-              publicId: img.publicId,
-            })) || [],
-            imageUrl: assetObj.imageUrl ? convertToHttpUrl(assetObj.imageUrl) : "",
+            documents: assetObj.documents
+              ? await resolveAssetFileUrls({ documents: assetObj.documents }).then(o => o.documents)
+              : assetObj.documents,
+            images: await Promise.all(
+              (assetObj.images || []).map(async (img) => ({
+                url: await resolveFileUrl(img.url),
+                publicId: img.publicId,
+              }))
+            ),
+            imageUrl: assetObj.imageUrl ? await resolveFileUrl(assetObj.imageUrl) : "",
             coordinates: assetObj.coordinates,
             createdAt: asset.createdAt,
             tokenizedAt: asset.tokenizedAt,
           };
-        }),
+        })),
         count: assets.length,
       },
     });
@@ -610,18 +651,9 @@ export async function getAllAssets(req, res) {
     return res.json({
       success: true,
       data: {
-        assets: assets.map((asset) => {
+        assets: await Promise.all(assets.map(async (asset) => {
           const assetObj = asset.toObject();
-          
-          // Convert document URLs to HTTP URLs
-          if (assetObj.documents) {
-            for (const key in assetObj.documents) {
-              if (assetObj.documents[key]?.url) {
-                assetObj.documents[key].url = convertToHttpUrl(assetObj.documents[key].url);
-              }
-            }
-          }
-          
+
           return {
             assetId: asset._id,
             assetName: asset.assetName,
@@ -629,7 +661,9 @@ export async function getAllAssets(req, res) {
             valuation: asset.valuation,
             currency: asset.currency,
             verificationStatus: asset.verificationStatus,
-            documents: assetObj.documents,
+            documents: assetObj.documents
+              ? await resolveAssetFileUrls({ documents: assetObj.documents }).then(o => o.documents)
+              : assetObj.documents,
             documentAuthentic: asset.documentAuthentic,
             ownershipVerified: asset.ownershipVerified,
             ocrData: asset.ocrData,
@@ -645,7 +679,7 @@ export async function getAllAssets(req, res) {
                 }
               : null,
           };
-        }),
+        })),
         count: assets.length,
       },
     });
@@ -683,18 +717,8 @@ export async function getAssetDetails(req, res) {
       });
     }
 
-    // Convert document URLs to HTTP URLs for frontend access
-    const assetWithHttpUrls = asset.toObject();
-    if (assetWithHttpUrls.documents) {
-      for (const key in assetWithHttpUrls.documents) {
-        if (assetWithHttpUrls.documents[key]?.url) {
-          assetWithHttpUrls.documents[key].url = convertToHttpUrl(assetWithHttpUrls.documents[key].url);
-        }
-      }
-    }
-    if (assetWithHttpUrls.document) {
-      assetWithHttpUrls.document = convertToHttpUrl(assetWithHttpUrls.document);
-    }
+    // Resolve stored file references to accessible URLs for frontend
+    const assetWithHttpUrls = await resolveAssetFileUrls(asset.toObject());
 
     return res.json({
       success: true,
@@ -1353,10 +1377,17 @@ export async function getAssets(req, res) {
 
     const assets = await Asset.find(filter);
 
+    const resolvedAssets = await Promise.all(
+      assets.map(async (asset) => {
+        const obj = asset.toObject ? asset.toObject() : asset;
+        return await resolveAssetFileUrls(obj);
+      })
+    );
+
     return res.json({
       success: true,
-      count: assets.length,
-      data: assets,
+      count: resolvedAssets.length,
+      data: resolvedAssets,
     });
   } catch (error) {
     console.error("Get blockchain assets error:", error);
@@ -1391,9 +1422,11 @@ export async function getAssetById(req, res) {
       });
     }
 
+    const obj = asset.toObject ? asset.toObject() : asset;
+
     return res.json({
       success: true,
-      data: asset,
+      data: await resolveAssetFileUrls(obj),
     });
   } catch (error) {
     console.error("Get blockchain asset error:", error);
@@ -1558,11 +1591,14 @@ export async function updateBlockchainStatus(req, res) {
     );
 
     const updatedAsset = await Asset.findOne({ assetId });
+    const updatedObj = updatedAsset?.toObject
+      ? updatedAsset.toObject()
+      : updatedAsset;
 
     return res.json({
       success: true,
       message: `Asset status updated to ${status}`,
-      data: updatedAsset,
+      data: await resolveAssetFileUrls(updatedObj),
     });
   } catch (error) {
     console.error("Update blockchain status error:", error);
