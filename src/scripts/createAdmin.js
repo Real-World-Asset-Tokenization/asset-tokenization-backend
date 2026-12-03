@@ -11,7 +11,8 @@ import User from "../models/User.js";
 const [emailArg, nameArg, passwordArg] = process.argv.slice(2);
 const email = (emailArg || "admin@assettoken.local").toLowerCase();
 const name = nameArg || "Platform Admin";
-const password = passwordArg || crypto.randomBytes(12).toString("base64url");
+const generatedPassword = passwordArg ? null : crypto.randomBytes(12).toString("base64url");
+const password = passwordArg || generatedPassword;
 
 if (password.length < 6) {
   console.error("Password must be at least 6 characters");
@@ -33,8 +34,10 @@ try {
 
   console.log(existed ? "Existing account promoted to admin and password reset." : "Admin account created.");
   console.log(`  Email:    ${email}`);
-  console.log(`  Password: ${password}`);
-  console.log("Store the password now; it is not saved anywhere in readable form.");
+  if (generatedPassword) {
+    console.log(`  Password: ${generatedPassword}`);
+    console.log("Store the password now; it is not saved anywhere in readable form.");
+  }
 } catch (e) {
   console.error(e.message);
   process.exitCode = 1;
