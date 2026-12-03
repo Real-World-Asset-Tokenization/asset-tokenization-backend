@@ -1,27 +1,10 @@
 import multer from "multer";
 import path from "path";
-import fs from "fs";
-import { fileURLToPath } from "url";
+import b2Service from "../services/b2Service.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Ensure upload directory exists
-const uploadDir = path.join(__dirname, "../../uploads");
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
-// Storage configuration - temporary local storage before Cloudinary upload
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, uploadDir);
-  },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + "-" + Math.round(Math.random() * 1e9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
-  },
-});
+// Storage configuration - files are kept in memory and uploaded to
+// Backblaze B2; nothing is persisted to the local filesystem.
+const storage = multer.memoryStorage();
 
 // File filter
 const fileFilter = (req, file, cb) => {
@@ -46,21 +29,40 @@ const upload = multer({
 });
 
 /**
- * Middleware to upload file to Cloudinary after multer upload
- * @param {string} folder - Cloudinary folder name
+ * Middleware to upload multer files to Backblaze B2.
+ * Each uploaded file gets `file.b2Key` and `file.b2Url` ('b2://<key>').
+ * @param {string} folder - B2 folder prefix for object keys
  * @returns {Function} Express middleware
  */
-const uploadToCloudinaryMiddleware = (folder = 'kyc-documents') => {
+const uploadToB2Middleware = (folder = "files") => {
   return async (req, res, next) => {
     try {
-      // For now, just use local file paths
-      // Cloudinary integration can be added later if needed
+      const ownerId = req.user?.userId || req.user?._id || "shared";
+      const files = [];
+
+      if (req.file) files.push(req.file);
+      if (req.files) {
+        if (Array.isArray(req.files)) {
+          files.push(...req.files);
+        } else {
+          for (const fieldFiles of Object.values(req.files)) {
+            files.push(...fieldFiles);
+          }
+        }
+      }
+
+      for (const file of files) {
+        const ref = await b2Service.toStorageRef(file, folder, ownerId);
+        file.b2Key = ref.key;
+        file.b2Url = ref.url;
+      }
+
       next();
     } catch (error) {
-      console.error('Upload middleware error:', error);
+      console.error("B2 upload middleware error:", error);
       return res.status(500).json({
         success: false,
-        message: 'Error uploading files',
+        message: "Error uploading files",
         error: error.message,
       });
     }
@@ -69,5 +71,5 @@ const uploadToCloudinaryMiddleware = (folder = 'kyc-documents') => {
 
 export {
   upload,
-  uploadToCloudinaryMiddleware,
+  uploadToB2Middleware,
 };

@@ -30,7 +30,7 @@ import { Asset } from "../models/Asset.js";
 import { protect, authorize } from "../middleware/auth.js";
 import {
   upload,
-  uploadToCloudinaryMiddleware,
+  uploadToB2Middleware,
 } from "../middleware/upload.js";
 
 const router = express.Router();
@@ -167,7 +167,7 @@ router.post(
     { name: "document", maxCount: 1 },
     { name: "images", maxCount: 5 },
   ]),
-  uploadToCloudinaryMiddleware("asset-documents"),
+  uploadToB2Middleware("asset-documents"),
   assetValidation,
   validate,
   uploadAsset
@@ -185,7 +185,7 @@ router.post(
     { name: "certificates", maxCount: 1 },
     { name: "images", maxCount: 5 },
   ]),
-  uploadToCloudinaryMiddleware("asset-documents"),
+  uploadToB2Middleware("asset-documents"),
   reuploadAssetDocuments
 );
 
