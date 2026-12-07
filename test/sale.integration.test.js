@@ -101,9 +101,11 @@ before(async () => {
   c = { registry, token, musd, market, sale, valuation };
 
   // Owner keeps 400; A 200, B 150, C 150, D 100.
-  for (const [k, n] of [["holderA", 200n], ["holderB", 150n], ["holderC", 150n], ["holderD", 100n]]) {
+  for (const [k, n] of [["holderA", 200n], ["holderB", 150n], ["holderD", 100n]]) {
     await (await token.connect(wallets.issuer).safeTransferFrom(wallets.issuer.address, wallets[k].address, 1, n, "0x")).wait();
   }
+  // C gets tokens only by batch transfer: the sale payout must find such holders too.
+  await (await token.connect(wallets.issuer).safeBatchTransferFrom(wallets.issuer.address, wallets.holderC.address, [1], [150n], "0x")).wait();
   for (const k of ["holderA", "buyer"]) await (await musd.mint(wallets[k].address, 100_000_000n * ONE)).wait();
 
   contractsFile = path.join(os.tmpdir(), `sale-test-contracts-${process.pid}.json`);

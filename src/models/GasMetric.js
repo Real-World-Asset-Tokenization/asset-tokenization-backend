@@ -23,7 +23,11 @@ const gasMetricSchema = new mongoose.Schema(
         "SaleVote",
         "SaleVoteRelay",
         "SaleAdmin",
-        "SaleClaim"
+        "SaleClaim",
+        "GovernanceProposal",
+        "GovernanceVote",
+        "GovernanceVoteRelay",
+        "GovernanceFinalize"
       ],
       index: true
     },

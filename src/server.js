@@ -21,6 +21,7 @@ import tokenizationRoutes from "./routes/tokenizationRoutes.js";
 import valuationRoutes from "./routes/valuationRoutes.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import saleRoutes from "./routes/saleRoutes.js";
+import governanceRoutes from "./routes/governanceRoutes.js";
 import recommendationRoutes from "./routes/recommendationRoutes.js";
 
 import { pipelineVerify } from "./controllers/kycController.js";
@@ -94,6 +95,9 @@ app.use("/api/orders", orderRoutes);
 
 // Full-property sale: buyer offers, token-holder voting (signed votes relayed in batches) and payout
 app.use("/api/sales", saleRoutes);
+
+// Token-holder votes on decisions about a property (signed votes relayed in batches)
+app.use("/api/governance", governanceRoutes);
 
 // Financial reports & time-weighted profit calculation
 app.use("/api/profit", profitRoutes);

@@ -9,6 +9,7 @@ import { requireDatabase } from "../middleware/requireDatabase.js";
 import { loadChain, VOTE_TYPES, saleDomain } from "../services/chainContracts.js";
 import { hashLeaf, MerkleTreeEngine } from "../services/MerkleDistributionService.js";
 import gasAnalyticsService from "../services/GasAnalyticsService.js";
+import { queryEvents } from "../services/queryEvents.js";
 
 const router = express.Router();
 router.use(requireDatabase);
@@ -205,10 +206,17 @@ router.post("/:offerId/confirm", ...adminOnly, adminAction(async (req, res, chai
   if (Number(offer.status) !== 3) throw fail(400, "Only an approved offer can be confirmed");
 
   const assetId = offer.assetId;
-  const logs = await chain.assetToken.queryFilter(chain.assetToken.filters.TransferSingle(), 0);
+  // Tokens can arrive one property at a time or in a batch; both kinds of receiver must be paid.
+  const [single, batches] = await Promise.all([
+    queryEvents(chain.assetToken, chain.assetToken.filters.TransferSingle()),
+    queryEvents(chain.assetToken, chain.assetToken.filters.TransferBatch()),
+  ]);
   const candidates = new Set();
-  for (const log of logs) {
+  for (const log of single) {
     if (log.args.id === assetId && log.args.to !== ethers.ZeroAddress) candidates.add(log.args.to);
+  }
+  for (const log of batches) {
+    if (log.args.to !== ethers.ZeroAddress && log.args[3].includes(assetId)) candidates.add(log.args.to); // args[3] = ids
   }
 
   const supply = await chain.assetToken.totalShares(assetId);

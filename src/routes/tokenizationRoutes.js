@@ -18,6 +18,7 @@ const deployedPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..
 import { requireDatabase } from "../middleware/requireDatabase.js";
 import User from "../models/User.js";
 import { asString, escapeRegex } from "../config/security.js";
+import { queryEvents } from "../services/queryEvents.js";
 
 const router = express.Router();
 // Account-specific data must never be answered from unrelated demo seeds.
@@ -229,7 +230,7 @@ router.get("/valuation/:assetId", async (req, res) => {
     const a = await registry.getAsset(id);
     const valuation = Number(a.valuationLKR);
     const shares = Number(a.totalShares);
-    const events = await registry.queryFilter(registry.filters.AssetValuationUpdated(id));
+    const events = await queryEvents(registry, registry.filters.AssetValuationUpdated(id));
     const data = {
       assetId: id,
       name: a.name,
