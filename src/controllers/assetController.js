@@ -10,6 +10,7 @@ import { Asset } from "../models/Asset.js";
 import User from "../models/User.js";
 import DocumentHash from "../models/DocumentHash.js";
 import aiService from "../services/aiService.js";
+import b2Service from "../services/b2Service.js";
 import blockchainService from "../services/blockchainService.js";
 import { VerifiedAssetService } from "../services/verifiedAssetService.js";
 import blockchainReconciler from "../services/blockchainReconciliationService.js";
@@ -21,20 +22,40 @@ import ownershipTransferService from "../services/ownershipTransferService.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Helper function to convert local file path to HTTP URL
-const convertToHttpUrl = (filePath) => {
-  if (!filePath) return null;
-  
-  // If it's already an HTTP URL, return as-is
-  if (filePath.startsWith('http://') || filePath.startsWith('https://')) {
-    return filePath;
+// Helper to resolve a stored file reference (b2://, http(s), legacy path)
+// into a client-usable URL.
+const resolveFileUrl = (value) => b2Service.resolveStoredUrl(value);
+
+// Resolve all file references on an asset object in place.
+const resolveAssetFileUrls = async (assetObj) => {
+  if (!assetObj) return assetObj;
+
+  if (assetObj.document) {
+    assetObj.document = await resolveFileUrl(assetObj.document);
   }
-  
-  // Extract filename from local path
-  const filename = path.basename(filePath);
-  
-  // Return HTTP URL
-  return `http://localhost:5001/uploads/${filename}`;
+
+  if (assetObj.documents) {
+    for (const key of Object.keys(assetObj.documents)) {
+      const doc = assetObj.documents[key];
+      if (doc?.url) {
+        doc.url = await resolveFileUrl(doc.url);
+      }
+    }
+  }
+
+  if (Array.isArray(assetObj.images)) {
+    for (const img of assetObj.images) {
+      if (img?.url) {
+        img.url = await resolveFileUrl(img.url);
+      }
+    }
+  }
+
+  if (assetObj.imageUrl) {
+    assetObj.imageUrl = await resolveFileUrl(assetObj.imageUrl);
+  }
+
+  return assetObj;
 };
 
 // The merged Asset model registers this Mongoose model.
@@ -80,8 +101,8 @@ export async function uploadAsset(req, res) {
 
       if (file) {
         documents[field] = {
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         };
       }
     }
@@ -92,8 +113,8 @@ export async function uploadAsset(req, res) {
 
     if (legacyFile && !documents.deed) {
       documents.deed = {
-        url: convertToHttpUrl(legacyFile.path),
-        publicId: legacyFile.filename,
+        url: legacyFile.b2Url,
+        publicId: legacyFile.b2Key,
       };
     }
 
@@ -113,8 +134,8 @@ export async function uploadAsset(req, res) {
       const file = imageFiles[i];
       if (file) {
         images.push({
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         });
       }
     }
@@ -166,9 +187,14 @@ export async function uploadAsset(req, res) {
           .digest("hex"),
     });
 
+    // Kick off automated per-document verification in the background
+    autoVerifyAssetDocuments(asset).catch((err) =>
+      console.error(`[AutoVerify] Asset ${asset._id} failed:`, err)
+    );
+
     return res.status(201).json({
       success: true,
-      message: "Asset documents uploaded successfully",
+      message: "Asset documents uploaded successfully. Automated document verification is running in the background.",
       data: {
         assetId: asset._id,
         assetName: asset.assetName,
@@ -182,7 +208,7 @@ export async function uploadAsset(req, res) {
             Boolean(value),
           ])
         ),
-        images: images.map(img => img.url),
+        images: await Promise.all(images.map(img => resolveFileUrl(img.url))),
         coordinates: asset.coordinates,
       },
     });
@@ -242,13 +268,17 @@ export async function reuploadAssetDocuments(req, res) {
       "certificates",
     ];
 
+    // Keep previous B2 references so replaced objects can be deleted
+    const previousDocs = { ...asset.documents };
+    const previousImages = [...(asset.images || [])];
+
     for (const field of fileFields) {
       const file = req.files?.[field]?.[0];
 
       if (file) {
         documents[field] = {
-          url: convertToHttpUrl(file.path),
-          publicId: file.filename,
+          url: file.b2Url,
+          publicId: file.b2Key,
         };
       }
     }
@@ -265,8 +295,8 @@ export async function reuploadAssetDocuments(req, res) {
         const file = imageFiles[i];
         if (file) {
           images.push({
-            url: convertToHttpUrl(file.path),
-            publicId: file.filename,
+            url: file.b2Url,
+            publicId: file.b2Key,
           });
         }
       }
@@ -301,6 +331,30 @@ export async function reuploadAssetDocuments(req, res) {
 
     await asset.save();
 
+    // Delete replaced B2 objects (best-effort)
+    for (const field of fileFields) {
+      if (req.files?.[field]?.[0] && previousDocs[field]?.url) {
+        await b2Service.deleteStoredRef(previousDocs[field].url);
+      }
+    }
+    if (imageFiles.length > 0) {
+      for (const img of previousImages) {
+        await b2Service.deleteStoredRef(img?.url);
+      }
+    }
+
+    // Clear per-document results for re-uploaded fields, then re-verify
+    const verifications = { ...(asset.documentVerifications || {}) };
+    for (const field of fileFields) {
+      if (req.files?.[field]?.[0]) delete verifications[field];
+    }
+    asset.documentVerifications = verifications;
+    await asset.save();
+
+    autoVerifyAssetDocuments(asset).catch((err) =>
+      console.error(`[AutoVerify] Asset ${asset._id} re-verify failed:`, err)
+    );
+
     return res.status(200).json({
       success: true,
       message: "Asset documents re-uploaded successfully. Please run verification again.",
@@ -314,7 +368,7 @@ export async function reuploadAssetDocuments(req, res) {
             Boolean(value),
           ])
         ),
-        images: images.map(img => img.url),
+        images: await Promise.all(images.map(img => resolveFileUrl(img.url))),
       },
     });
   } catch (error) {
@@ -368,13 +422,22 @@ export async function verifyAsset(req, res) {
       });
     }
 
-    const documentUrl =
+    const storedDocumentUrl =
       asset.documents?.deed?.url || asset.document;
 
-    if (!documentUrl) {
+    if (!storedDocumentUrl) {
       return res.status(400).json({
         success: false,
         message: "No document found for verification",
+      });
+    }
+
+    // Resolve B2 / legacy references to a fetchable URL
+    const documentUrl = await b2Service.resolveForFetch(storedDocumentUrl);
+    if (!documentUrl) {
+      return res.status(400).json({
+        success: false,
+        message: "Document URL could not be resolved",
       });
     }
 
@@ -536,17 +599,8 @@ export async function getUserAssets(req, res) {
     return res.json({
       success: true,
       data: {
-        assets: assets.map((asset) => {
+        assets: await Promise.all(assets.map(async (asset) => {
           const assetObj = asset.toObject();
-
-          // Convert document URLs to HTTP URLs
-          if (assetObj.documents) {
-            for (const key in assetObj.documents) {
-              if (assetObj.documents[key]?.url) {
-                assetObj.documents[key].url = convertToHttpUrl(assetObj.documents[key].url);
-              }
-            }
-          }
 
           return {
             assetId: asset._id,
@@ -573,17 +627,21 @@ export async function getUserAssets(req, res) {
             rejectionReason: asset.rejectionReason,
             txHash: asset.txHash,
             issuerWallet: asset.issuerWallet,
-            documents: assetObj.documents,
-            images: assetObj.images?.map(img => ({
-              url: convertToHttpUrl(img.url),
-              publicId: img.publicId,
-            })) || [],
-            imageUrl: assetObj.imageUrl ? convertToHttpUrl(assetObj.imageUrl) : "",
+            documents: assetObj.documents
+              ? await resolveAssetFileUrls({ documents: assetObj.documents }).then(o => o.documents)
+              : assetObj.documents,
+            images: await Promise.all(
+              (assetObj.images || []).map(async (img) => ({
+                url: await resolveFileUrl(img.url),
+                publicId: img.publicId,
+              }))
+            ),
+            imageUrl: assetObj.imageUrl ? await resolveFileUrl(assetObj.imageUrl) : "",
             coordinates: assetObj.coordinates,
             createdAt: asset.createdAt,
             tokenizedAt: asset.tokenizedAt,
           };
-        }),
+        })),
         count: assets.length,
       },
     });
@@ -610,18 +668,9 @@ export async function getAllAssets(req, res) {
     return res.json({
       success: true,
       data: {
-        assets: assets.map((asset) => {
+        assets: await Promise.all(assets.map(async (asset) => {
           const assetObj = asset.toObject();
-          
-          // Convert document URLs to HTTP URLs
-          if (assetObj.documents) {
-            for (const key in assetObj.documents) {
-              if (assetObj.documents[key]?.url) {
-                assetObj.documents[key].url = convertToHttpUrl(assetObj.documents[key].url);
-              }
-            }
-          }
-          
+
           return {
             assetId: asset._id,
             assetName: asset.assetName,
@@ -629,11 +678,40 @@ export async function getAllAssets(req, res) {
             valuation: asset.valuation,
             currency: asset.currency,
             verificationStatus: asset.verificationStatus,
-            documents: assetObj.documents,
+            documents: assetObj.documents
+              ? await resolveAssetFileUrls({ documents: assetObj.documents }).then(o => o.documents)
+              : assetObj.documents,
             documentAuthentic: asset.documentAuthentic,
             ownershipVerified: asset.ownershipVerified,
             ocrData: asset.ocrData,
             rejectionReason: asset.rejectionReason,
+            riskScore: asset.riskScore,
+            clarityScore: asset.clarityScore,
+            aiGenerated: asset.aiGenerated,
+            manipulationDetected: asset.manipulationDetected,
+            documentVerifications: asset.documentVerifications
+              ? Object.fromEntries(
+                  Object.entries(asset.documentVerifications).map(
+                    ([key, v]) => [
+                      key,
+                      {
+                        finalDecision: v?.finalDecision || null,
+                        riskScore: v?.riskScore,
+                        error: v?.error ? true : undefined,
+                        flags: v
+                          ? {
+                              aiGenerated: v.aiGenerated?.is_generated === true,
+                              manipulated: v.manipulation?.manipulationDetected === true,
+                              lowQuality: v.clarity?.passed === false,
+                              duplicate: Boolean(v.duplicateOf),
+                            }
+                          : undefined,
+                      },
+                    ]
+                  )
+                )
+              : undefined,
+            pipelineDecision: asset.pipelineResults?.finalDecision || null,
             createdAt: asset.createdAt,
             verifiedAt: asset.verifiedAt,
             owner: asset.ownerId
@@ -645,7 +723,7 @@ export async function getAllAssets(req, res) {
                 }
               : null,
           };
-        }),
+        })),
         count: assets.length,
       },
     });
@@ -683,18 +761,8 @@ export async function getAssetDetails(req, res) {
       });
     }
 
-    // Convert document URLs to HTTP URLs for frontend access
-    const assetWithHttpUrls = asset.toObject();
-    if (assetWithHttpUrls.documents) {
-      for (const key in assetWithHttpUrls.documents) {
-        if (assetWithHttpUrls.documents[key]?.url) {
-          assetWithHttpUrls.documents[key].url = convertToHttpUrl(assetWithHttpUrls.documents[key].url);
-        }
-      }
-    }
-    if (assetWithHttpUrls.document) {
-      assetWithHttpUrls.document = convertToHttpUrl(assetWithHttpUrls.document);
-    }
+    // Resolve stored file references to accessible URLs for frontend
+    const assetWithHttpUrls = await resolveAssetFileUrls(asset.toObject());
 
     return res.json({
       success: true,
@@ -1353,10 +1421,17 @@ export async function getAssets(req, res) {
 
     const assets = await Asset.find(filter);
 
+    const resolvedAssets = await Promise.all(
+      assets.map(async (asset) => {
+        const obj = asset.toObject ? asset.toObject() : asset;
+        return await resolveAssetFileUrls(obj);
+      })
+    );
+
     return res.json({
       success: true,
-      count: assets.length,
-      data: assets,
+      count: resolvedAssets.length,
+      data: resolvedAssets,
     });
   } catch (error) {
     console.error("Get blockchain assets error:", error);
@@ -1391,9 +1466,11 @@ export async function getAssetById(req, res) {
       });
     }
 
+    const obj = asset.toObject ? asset.toObject() : asset;
+
     return res.json({
       success: true,
-      data: asset,
+      data: await resolveAssetFileUrls(obj),
     });
   } catch (error) {
     console.error("Get blockchain asset error:", error);
@@ -1558,11 +1635,14 @@ export async function updateBlockchainStatus(req, res) {
     );
 
     const updatedAsset = await Asset.findOne({ assetId });
+    const updatedObj = updatedAsset?.toObject
+      ? updatedAsset.toObject()
+      : updatedAsset;
 
     return res.json({
       success: true,
       message: `Asset status updated to ${status}`,
-      data: updatedAsset,
+      data: await resolveAssetFileUrls(updatedObj),
     });
   } catch (error) {
     console.error("Update blockchain status error:", error);
@@ -1644,6 +1724,222 @@ async function checkDocumentHashDuplicate(hash, assetId) {
   }
 
   return { isDuplicate: false };
+}
+
+// ==========================================
+// 16b. AUTOMATED PER-DOCUMENT VERIFICATION
+// ==========================================
+const ASSET_DOCUMENT_FIELDS = [
+  "deed",
+  "surveyPlan",
+  "extracts",
+  "priorDeeds",
+  "certificates",
+];
+
+// Download a stored file reference (B2 / legacy / external) to a temp
+// file and run the AI document pipeline on it.
+async function runPipelineOnStoredRef(storedRef, tmpPrefix) {
+  const tempDir = path.resolve(__dirname, "../../temp");
+  fs.mkdirSync(tempDir, { recursive: true });
+
+  const tmpPath = path.join(
+    tempDir,
+    `${tmpPrefix}_${Date.now()}_${Math.round(Math.random() * 1e6)}.pdf`
+  );
+
+  try {
+    const fetchUrl = await b2Service.resolveForFetch(storedRef);
+    if (!fetchUrl) {
+      return { error: "File reference could not be resolved" };
+    }
+
+    const response = await axios.get(fetchUrl, {
+      responseType: "arraybuffer",
+      timeout: 60000,
+      maxContentLength: 15 * 1024 * 1024,
+      maxBodyLength: 15 * 1024 * 1024,
+    });
+
+    fs.writeFileSync(tmpPath, response.data);
+
+    return await aiService.runAssetDocumentPipeline(tmpPath);
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_) {
+      // ignore cleanup errors
+    }
+  }
+}
+
+function summarizeDocVerification(field, result) {
+  const stages = result.stages || {};
+  const clarity = stages.stage1_clarity || {};
+  const aiGen = stages.stage2_ai_generation || {};
+  const manip = stages.stage3_manipulation || {};
+  const ocrData = stages.stage5_ocr?.extractedData || {};
+  const risk = stages.stage6_risk || {};
+
+  return {
+    field,
+    pipelineVersion: result.pipelineVersion,
+    pipelineRunAt: new Date(),
+    finalDecision: result.finalDecision || null,
+    abortedAt: result.abortedAt || null,
+    abortReason: result.abortReason || null,
+    riskScore: risk.riskScore,
+    riskLevel: risk.riskLevel,
+    clarity: {
+      passed: clarity.passed,
+      qualityScore: clarity.qualityScore,
+      issues: clarity.issues || [],
+    },
+    aiGenerated: {
+      is_generated: aiGen.is_generated === true,
+      confidence: aiGen.confidence,
+      generator_name: aiGen.generator_name || null,
+      method: aiGen.method,
+    },
+    manipulation: {
+      manipulationDetected: manip.manipulationDetected === true,
+      confidence: manip.confidence,
+      method: manip.method,
+      elaVariance: manip.elaVariance,
+    },
+    hash: stages.stage4_hash?.hash || null,
+    hashType: stages.stage4_hash?.hash_type || null,
+    ocrFieldsExtracted: Object.values(ocrData).filter(Boolean).length,
+    riskFactors: risk.factors || {},
+    duplicateOf: null,
+    error: null,
+  };
+}
+
+// Run the AI pipeline on every uploaded document of an asset and store
+// per-document results. Intended to run in the background.
+async function autoVerifyAssetDocuments(asset) {
+  try {
+    const docFields = ASSET_DOCUMENT_FIELDS.filter(
+      (field) => asset.documents?.[field]?.url
+    );
+
+    if (docFields.length === 0) return;
+
+    const verifications = { ...(asset.documentVerifications || {}) };
+    const rawResults = {};
+
+    for (const field of docFields) {
+      try {
+        const result = await runPipelineOnStoredRef(
+          asset.documents[field].url,
+          `${field}_${asset._id}`
+        );
+
+        if (result?.error) {
+          verifications[field] = {
+            field,
+            pipelineRunAt: new Date(),
+            error: result.error,
+          };
+          continue;
+        }
+
+        rawResults[field] = result;
+        verifications[field] = summarizeDocVerification(field, result);
+
+        // Perceptual-hash duplicate check for non-deed documents
+        const hash = verifications[field].hash;
+        if (hash && field !== "deed") {
+          const duplicate = await checkDocumentHashDuplicate(hash, asset._id);
+          if (duplicate.isDuplicate) {
+            verifications[field].duplicateOf = duplicate.duplicateAssetId;
+          } else {
+            await DocumentHash.create({
+              hash,
+              assetId: asset._id,
+              ownerId: asset.ownerId,
+              uploadDate: new Date(),
+            });
+          }
+        }
+      } catch (docError) {
+        console.error(
+          `[AutoVerify] Asset ${asset._id} doc ${field} failed:`,
+          docError.message
+        );
+        verifications[field] = {
+          field,
+          pipelineRunAt: new Date(),
+          error: docError.message,
+        };
+      }
+
+      // Persist progress after each document so partial results are visible
+      asset.documentVerifications = verifications;
+      await asset.save().catch(() => {});
+    }
+
+    const validDocs = docFields
+      .map((f) => verifications[f])
+      .filter((v) => v && !v.error);
+
+    if (validDocs.length === 0) {
+      asset.documentVerifications = verifications;
+      await asset.save();
+      return;
+    }
+
+    // Apply the deed pipeline through the existing single-document path so
+    // pipelineResults, DocumentHash registration and base status stay intact
+    if (rawResults.deed) {
+      const user = await User.findById(asset.ownerId);
+      if (user) {
+        await applyAssetPipelineResults(asset, rawResults.deed, user);
+      }
+    }
+
+    // Roll up multi-document flags (these override the deed-only values)
+    asset.aiGenerated = validDocs.some(
+      (d) => d.aiGenerated?.is_generated === true
+    );
+    asset.manipulationDetected = validDocs.some(
+      (d) => d.manipulation?.manipulationDetected === true
+    );
+    asset.documentAuthentic = validDocs.every(
+      (d) => d.clarity?.passed === true
+    );
+    asset.riskScore = Math.max(
+      ...validDocs.map((d) => Number(d.riskScore) || 0)
+    );
+    asset.duplicateOf =
+      validDocs.map((d) => d.duplicateOf).find(Boolean) || asset.duplicateOf;
+
+    // Worst-case verification status across all documents
+    const decisions = validDocs.map((d) => d.finalDecision);
+    if (decisions.includes("rejected")) {
+      asset.verificationStatus = "rejected";
+      asset.rejectionReason = docFields
+        .filter((f) => verifications[f]?.finalDecision === "rejected")
+        .map(
+          (f) =>
+            `${f}: ${verifications[f]?.abortReason || "verification failed"}`
+        )
+        .join("; ");
+    } else if (asset.verificationStatus === "pending") {
+      asset.verificationStatus = "under_review";
+    }
+
+    asset.documentVerifications = verifications;
+    await asset.save();
+
+    console.log(
+      `[AutoVerify] Asset ${asset._id} complete: ` +
+        docFields.map((f) => `${f}=${verifications[f]?.finalDecision || verifications[f]?.error}`).join(", ")
+    );
+  } catch (error) {
+    console.error(`[AutoVerify] Asset ${asset._id} failed:`, error.message);
+  }
 }
 
 // ==========================================

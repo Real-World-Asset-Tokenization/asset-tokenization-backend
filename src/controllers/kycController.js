@@ -1,6 +1,7 @@
 import KYC from "../models/KYC.js";
 import User from "../models/User.js";
 import aiService from "../services/aiService.js";
+import b2Service from "../services/b2Service.js";
 import axios from "axios";
 import FormData from "form-data";
 import fs from "fs";
@@ -9,28 +10,6 @@ import { fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Helper function to convert local file path to HTTP URL
-const convertToHttpUrl = (filePath) => {
-  if (!filePath) return null;
-  
-  // If it's already an HTTP URL, return as-is
-  if (filePath.startsWith('http://') || filePath.startsWith('https://')) {
-    return filePath;
-  }
-  
-  // Extract filename from local path
-  const filename = path.basename(filePath);
-  
-  // Return HTTP URL
-  return `http://localhost:5001/uploads/${filename}`;
-};
-
-// Cloudinary integration stub - can be implemented later
-const deleteFromCloudinary = async (publicId) => {
-  // Placeholder for Cloudinary deletion
-  console.log(`Would delete Cloudinary image: ${publicId}`);
-};
 
 // =============================================================================
 // HELPER FUNCTIONS
@@ -78,42 +57,13 @@ export const uploadDocument = async (req, res) => {
     }
 
     try {
-      // Resolve image path (local file or remote URL)
-      const getImagePath = async (imageUrl, fileName) => {
-        if (!imageUrl) {
-          throw new Error("Image URL is undefined");
-        }
-        if (imageUrl.match(/^[A-Za-z]:\\/)) {
-          if (!fs.existsSync(imageUrl)) {
-            throw new Error(`Local file not found: ${imageUrl}`);
-          }
-          return imageUrl;
-        }
-        if (imageUrl.startsWith('http://localhost') || imageUrl.startsWith('http://127.0.0.1')) {
-          // Convert HTTP URL to local file path
-          const filename = path.basename(imageUrl);
-          const localPath = path.join(__dirname, '../../uploads', filename);
-          
-          if (!fs.existsSync(localPath)) {
-            throw new Error(`Local file not found: ${localPath}`);
-          }
-          return localPath;
-        }
-        const downloadPath = path.join(tempDir, fileName);
-        const response = await axios({ method: "get", url: imageUrl, responseType: "stream" });
-        const writer = fs.createWriteStream(downloadPath);
-        response.data.pipe(writer);
-        await new Promise((resolve, reject) => {
-          writer.on("finish", resolve);
-          writer.on("error", reject);
-        });
-        return downloadPath;
-      };
-
-      documentPath = await getImagePath(
-        req.file.path,
-        `doc_${userId}_${Date.now()}.jpg`
+      // Write the in-memory upload to a temp file for the AI service
+      const ext = path.extname(req.file.originalname || "") || ".jpg";
+      documentPath = path.join(
+        tempDir,
+        `doc_${userId}_${Date.now()}${ext}`
       );
+      fs.writeFileSync(documentPath, req.file.buffer);
 
       // Call AI service to extract ID number from document
       const ocrResult = await aiService.extractTextFromDocument(documentPath);
@@ -127,10 +77,8 @@ export const uploadDocument = async (req, res) => {
       const extractedIdNumber = ocrResult?.data?.idNumber;
 
       if (!extractedIdNumber) {
-        // OCR failed to extract ID number - delete local file and reject
-        if (fs.existsSync(req.file.path)) {
-          fs.unlinkSync(req.file.path);
-        }
+        // OCR failed to extract ID number - delete B2 object and reject
+        await b2Service.deleteByKey(req.file.b2Key);
         return res.status(400).json({
           success: false,
           message: "Failed to extract ID number from document. Please ensure the image is clear and readable.",
@@ -143,10 +91,8 @@ export const uploadDocument = async (req, res) => {
 
       // Compare entered ID with OCR-extracted ID
       if (normalizedEnteredId !== normalizedExtractedId) {
-        // ID number mismatch - delete local file and reject
-        if (fs.existsSync(req.file.path)) {
-          fs.unlinkSync(req.file.path);
-        }
+        // ID number mismatch - delete B2 object and reject
+        await b2Service.deleteByKey(req.file.b2Key);
         return res.status(400).json({
           success: false,
           message: "The ID number entered does not match the ID number extracted from the document. Please verify and try again.",
@@ -160,10 +106,8 @@ export const uploadDocument = async (req, res) => {
       // Check if ID number already exists in database
       const existingIdNumber = await KYC.findOne({ idNumber: normalizedEnteredId });
       if (existingIdNumber) {
-        // ID number already registered - delete local file and reject
-        if (fs.existsSync(req.file.path)) {
-          fs.unlinkSync(req.file.path);
-        }
+        // ID number already registered - delete B2 object and reject
+        await b2Service.deleteByKey(req.file.b2Key);
         return res.status(400).json({
           success: false,
           message: "This ID number is already registered in the system. Each ID can only be used once.",
@@ -175,8 +119,8 @@ export const uploadDocument = async (req, res) => {
         userId,
         idType,
         idNumber: normalizedEnteredId,
-        documentImage: convertToHttpUrl(req.file.path),
-        documentImagePublicId: req.file.filename,
+        documentImage: req.file.b2Url,
+        documentImagePublicId: req.file.b2Key,
         verificationStatus: "pending",
       });
 
@@ -187,7 +131,7 @@ export const uploadDocument = async (req, res) => {
           kycId: kyc._id,
           idType: kyc.idType,
           idNumber: kyc.idNumber,
-          documentImage: kyc.documentImage,
+          documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
           verificationStatus: kyc.verificationStatus,
         },
       });
@@ -196,9 +140,9 @@ export const uploadDocument = async (req, res) => {
       if (documentPath && fs.existsSync(documentPath) && documentPath.startsWith(tempDir)) {
         fs.unlinkSync(documentPath);
       }
-      // Delete local file if validation failed
-      if (req.file && fs.existsSync(req.file.path)) {
-        fs.unlinkSync(req.file.path);
+      // Delete the uploaded B2 object if validation failed
+      if (req.file?.b2Key) {
+        await b2Service.deleteByKey(req.file.b2Key);
       }
       throw validationError;
     }
@@ -233,9 +177,9 @@ export const uploadSelfie = async (req, res) => {
       });
     }
 
-    // Update selfie with HTTP URL
-    kyc.selfie = convertToHttpUrl(req.file.path);
-    kyc.selfiePublicId = req.file.filename;
+    // Update selfie with B2 storage reference
+    kyc.selfie = req.file.b2Url;
+    kyc.selfiePublicId = req.file.b2Key;
     kyc.verificationStatus = "under_review";
 
     // Handle liveness detection data if provided
@@ -257,7 +201,7 @@ export const uploadSelfie = async (req, res) => {
       message: "Selfie uploaded successfully",
       data: {
         kycId: kyc._id,
-        selfie: kyc.selfie,
+        selfie: await b2Service.resolveStoredUrl(kyc.selfie),
         verificationStatus: kyc.verificationStatus,
         livenessCheckPassed: kyc.livenessCheckPassed,
         livenessChallenges: kyc.livenessChallenges,
@@ -297,25 +241,29 @@ export const reuploadKYCDocuments = async (req, res) => {
     }
 
     let documentImage = kyc.documentImage;
-    let documentPublicId = kyc.documentPublicId;
+    let documentPublicId = kyc.documentImagePublicId;
     let selfie = kyc.selfie;
     let selfiePublicId = kyc.selfiePublicId;
 
+    // Keep previous B2 references so replaced objects can be deleted
+    const previousDocumentImage = kyc.documentImage;
+    const previousSelfie = kyc.selfie;
+
     // Handle document re-upload
     if (req.files?.document?.[0]) {
-      documentImage = convertToHttpUrl(req.files.document[0].path);
-      documentPublicId = req.files.document[0].filename;
+      documentImage = req.files.document[0].b2Url;
+      documentPublicId = req.files.document[0].b2Key;
     }
 
     // Handle selfie re-upload
     if (req.files?.selfie?.[0]) {
-      selfie = convertToHttpUrl(req.files.selfie[0].path);
-      selfiePublicId = req.files.selfie[0].filename;
+      selfie = req.files.selfie[0].b2Url;
+      selfiePublicId = req.files.selfie[0].b2Key;
     }
 
     // Reset verification status and clear previous results
     kyc.documentImage = documentImage;
-    kyc.documentPublicId = documentPublicId;
+    kyc.documentImagePublicId = documentPublicId;
     kyc.selfie = selfie;
     kyc.selfiePublicId = selfiePublicId;
     kyc.idType = idType || kyc.idType;
@@ -330,13 +278,21 @@ export const reuploadKYCDocuments = async (req, res) => {
 
     await kyc.save();
 
+    // Delete replaced B2 objects (best-effort)
+    if (req.files?.document?.[0]) {
+      await b2Service.deleteStoredRef(previousDocumentImage);
+    }
+    if (req.files?.selfie?.[0]) {
+      await b2Service.deleteStoredRef(previousSelfie);
+    }
+
     return res.status(200).json({
       success: true,
       message: "KYC documents re-uploaded successfully. Please run verification again.",
       data: {
         kycId: kyc._id,
-        documentImage: kyc.documentImage,
-        selfie: kyc.selfie,
+        documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
+        selfie: await b2Service.resolveStoredUrl(kyc.selfie),
         verificationStatus: kyc.verificationStatus,
       },
     });
@@ -377,11 +333,13 @@ export const verifyKYC = async (req, res) => {
 
     let documentPath, selfiePath;
 
-    // Helper to resolve image path (local file or remote URL)
+    // Helper to resolve image path (B2 ref, local file, or remote URL)
     const getImagePath = async (imageUrl, fileName) => {
       if (!imageUrl) {
         throw new Error("Image URL is undefined");
       }
+      // Resolve B2 / legacy references to a fetchable URL first
+      imageUrl = await b2Service.resolveForFetch(imageUrl);
       if (imageUrl.match(/^[A-Za-z]:\\/)) {
         if (!fs.existsSync(imageUrl)) {
           throw new Error(`Local file not found: ${imageUrl}`);
@@ -493,8 +451,8 @@ export const getKYCStatus = async (req, res) => {
         rejectionReason: kyc.rejectionReason,
         createdAt: kyc.createdAt,
         verifiedAt: kyc.verifiedAt,
-        documentImage: convertToHttpUrl(kyc.documentImage),
-        selfie: convertToHttpUrl(kyc.selfie),
+        documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
+        selfie: await b2Service.resolveStoredUrl(kyc.selfie),
       },
     });
   } catch (error) {
@@ -554,8 +512,8 @@ export const getKYCDetailsByUserId = async (req, res) => {
           ocrData: kyc.ocrData,
           pipelineResults: kyc.pipelineResults,
           rejectionReason: kyc.rejectionReason,
-          documentImage: convertToHttpUrl(kyc.documentImage),
-          selfie: convertToHttpUrl(kyc.selfie),
+          documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
+          selfie: await b2Service.resolveStoredUrl(kyc.selfie),
           createdAt: kyc.createdAt,
           verifiedAt: kyc.verifiedAt,
         },
@@ -687,11 +645,13 @@ export const adminVerifyKYC = async (req, res) => {
 
     let documentPath, selfiePath;
 
-    // Helper to resolve image path (local file or remote URL)
+    // Helper to resolve image path (B2 ref, local file, or remote URL)
     const getImagePath = async (imageUrl, fileName) => {
       if (!imageUrl) {
         throw new Error("Image URL is undefined");
       }
+      // Resolve B2 / legacy references to a fetchable URL first
+      imageUrl = await b2Service.resolveForFetch(imageUrl);
       if (imageUrl.match(/^[A-Za-z]:\\/)) {
         if (!fs.existsSync(imageUrl)) {
           throw new Error(`Local file not found: ${imageUrl}`);
@@ -735,7 +695,7 @@ export const adminVerifyKYC = async (req, res) => {
           success: false,
           message: "Document image not accessible",
           error: `Cannot access document image: ${docError.message}`,
-          documentImage: kyc.documentImage,
+          documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
         });
       }
 
@@ -749,7 +709,7 @@ export const adminVerifyKYC = async (req, res) => {
           success: false,
           message: "Selfie image not accessible",
           error: `Cannot access selfie image: ${selfieError.message}`,
-          selfie: kyc.selfie,
+          selfie: await b2Service.resolveStoredUrl(kyc.selfie),
         });
       }
 
@@ -778,8 +738,8 @@ export const adminVerifyKYC = async (req, res) => {
           faceScore: kyc.faceScore,
           documentAuthentic: kyc.documentAuthentic,
           ocrData: kyc.ocrData,
-          documentImage: kyc.documentImage,
-          selfie: kyc.selfie,
+          documentImage: await b2Service.resolveStoredUrl(kyc.documentImage),
+          selfie: await b2Service.resolveStoredUrl(kyc.selfie),
           verifiedAt: kyc.verifiedAt,
           rejectionReason: kyc.rejectionReason,
           // Full pipeline stage-by-stage breakdown
@@ -950,8 +910,13 @@ export const pipelineVerify = async (req, res) => {
 
     let documentPath, selfiePath;
 
-    // Helper to download image from URL or use local file path
+    // Helper to download image from B2 ref, URL, or local file path
     const downloadImage = async (imageUrl, fileName) => {
+      if (!imageUrl) {
+        throw new Error("Image URL is undefined");
+      }
+      // Resolve B2 / legacy references to a fetchable URL first
+      imageUrl = await b2Service.resolveForFetch(imageUrl);
       // Check if it's a local file path (Windows or Unix)
       if (imageUrl.match(/^[A-Za-z]:\\/) || imageUrl.startsWith('/')) {
         if (!fs.existsSync(imageUrl)) {

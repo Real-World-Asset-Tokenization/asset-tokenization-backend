@@ -212,23 +212,28 @@ router.post("/", protect, async (req, res) => {
     }
 
     const orderHash = follows ? await chain.marketplace.hashFollowOrder(typed) : await chain.marketplace.hashOrder(typed);
+    if (!/^0x[0-9a-f]{64}$/i.test(orderHash)) {
+      return res.status(400).json({ success: false, message: "Invalid order hash" });
+    }
     const saved = await SignedOrder.findOneAndUpdate(
       { orderHash },
       {
-        orderHash,
-        seller: order.seller.toLowerCase(),
-        assetId: Number(order.assetId),
-        amount: Number(amount),
-        kind: follows ? "follow" : "fixed",
-        premiumBps: follows ? Number(typed.premiumBps) : 0,
-        floorPrice: follows ? typed.floorPrice.toString() : "0",
-        marketplace: chain.addresses.TokenMarketplace.toLowerCase(),
-        pricePerToken: price.toString(),
-        paymentToken: order.paymentToken,
-        expiry: Number(order.expiry || 0),
-        salt: String(order.salt),
-        signature,
-        status: "Active",
+        $set: {
+          orderHash,
+          seller: order.seller.toLowerCase(),
+          assetId: Number(order.assetId),
+          amount: Number(amount),
+          kind: follows ? "follow" : "fixed",
+          premiumBps: follows ? Number(typed.premiumBps) : 0,
+          floorPrice: follows ? typed.floorPrice.toString() : "0",
+          marketplace: chain.addresses.TokenMarketplace.toLowerCase(),
+          pricePerToken: price.toString(),
+          paymentToken: order.paymentToken,
+          expiry: Number(order.expiry || 0),
+          salt: String(order.salt),
+          signature,
+          status: "Active",
+        },
       },
       { upsert: true, new: true }
     );

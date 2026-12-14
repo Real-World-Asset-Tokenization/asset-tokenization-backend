@@ -1,0 +1,22 @@
+==================================================
+ID CARD EXTRACTION RESULTS
+==================================================
+
+OCR Method: EasyOCR
+Files Processed: 1
+
+------------------------------
+EXTRACTED FIELDS:
+------------------------------
+fullName: Duwa Hewage Lasan Navodya Jayalath
+idNumber: 200210700136
+dateOfBirth: 2002-04-16
+sex: Male
+address: Not detected
+dateOfIssue: Not detected
+placeOfBirth: Not detected
+
+------------------------------
+RAW OCR TEXT:
+------------------------------
+0us 3i55 Oikp*u5 (8/ Jtt "lo) uutol 9fl W0) SRIAAANKA NATIONAL IDENTTTY CARD QDU @ No ; 200210700136 50 Guuod Ccx} Do8fqu Ucca Qi muin sq CMQcs N8d_pCoungW 8ui6u$ Nae DUWA HEWAGE LASAN NAVODYA JAYALATH 3S 96(@ @Daj Une) / Sex 9010 Male So Jusn Daute of Birth 2002/04/16 cossigu Q*cS 60m)/J,7U6 'I HT6H//koi oo)Quun U ub Holder'$ Signature S681 Cu31 1vbs

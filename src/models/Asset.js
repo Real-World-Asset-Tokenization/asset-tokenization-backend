@@ -249,6 +249,13 @@ const assetSchema = new mongoose.Schema({
     },
   },
 
+  // Per-document automated verification results, keyed by document field
+  // (deed, surveyPlan, extracts, priorDeeds, certificates)
+  documentVerifications: {
+    type: mongoose.Schema.Types.Mixed,
+    default: {},
+  },
+
   // ==========================================
   // 6. OCR-EXTRACTED INFORMATION
   // ==========================================
