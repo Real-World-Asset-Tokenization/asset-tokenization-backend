@@ -21,8 +21,10 @@ import tokenizationRoutes from "./routes/tokenizationRoutes.js";
 import valuationRoutes from "./routes/valuationRoutes.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import saleRoutes from "./routes/saleRoutes.js";
+import notificationRoutes from "./routes/notificationRoutes.js";
 import governanceRoutes from "./routes/governanceRoutes.js";
 import recommendationRoutes from "./routes/recommendationRoutes.js";
+import ledgerRoutes from "./routes/ledgerRoutes.js";
 
 import { pipelineVerify } from "./controllers/kycController.js";
 import { protect } from "./middleware/auth.js";
@@ -96,8 +98,14 @@ app.use("/api/orders", orderRoutes);
 // Full-property sale: buyer offers, token-holder voting (signed votes relayed in batches) and payout
 app.use("/api/sales", saleRoutes);
 
+// Saved messages for buyers and token holders (sale approved, confirmed, complete, ...)
+app.use("/api/notifications", requireDatabase, notificationRoutes);
+
 // Token-holder votes on decisions about a property (signed votes relayed in batches)
 app.use("/api/governance", governanceRoutes);
+
+// Ownership ledger and transaction verification, rebuilt from on-chain transfer logs
+app.use("/api/ledger", ledgerRoutes);
 
 // Financial reports & time-weighted profit calculation
 app.use("/api/profit", profitRoutes);

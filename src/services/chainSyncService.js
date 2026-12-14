@@ -26,8 +26,10 @@ export async function chainStateOf(asset, ctx) {
   const owner = (asset.issuerWallet || asset.ownerAddress || "").toLowerCase();
   if (!owner || !asset.documentHash) return { state: "missing", chainId: null };
   const ids = await ctx.idsByIssuer(owner);
-  for (const id of ids) {
-    const record = await ctx.record(id);
+  // Fetch all of this issuer's on-chain records at once (results are shared between assets by the memo).
+  const records = await Promise.all(ids.map((id) => ctx.record(id)));
+  for (const [i, id] of ids.entries()) {
+    const record = records[i];
     if (record.documentHash === asset.documentHash && record.issuer.toLowerCase() === owner &&
         Number(record.totalShares) === Number(asset.totalShares)) {
       const minted = await ctx.isTokenized(id);
@@ -85,16 +87,25 @@ async function syncOne(asset, ctx) {
  * Returns Map(assetId -> { state, chainId }) or null when the chain is unreachable.
  */
 export async function syncAllWithChain({ force = false } = {}) {
-  if (running) return running;
-  if (!force && Date.now() - lastRun < TTL_MS && syncAllWithChain.cache) return syncAllWithChain.cache;
+  if (running) return force || !syncAllWithChain.cache ? running : syncAllWithChain.cache;
+  if (!force && syncAllWithChain.cache) {
+    if (Date.now() - lastRun < TTL_MS) return syncAllWithChain.cache;
+    // Stale-while-revalidate: answer from the last result now and refresh in the background, so pages do not wait on the chain.
+    startRun().catch(() => {});
+    return syncAllWithChain.cache;
+  }
+  return startRun();
+}
+
+function startRun() {
   running = (async () => {
     const ctx = chainContext();
     try { await ctx.ping(); } catch { return null; } // chain down: change nothing
     const assets = await Asset.find({});
     const out = new Map();
-    for (const asset of assets) {
+    await Promise.all(assets.map(async (asset) => {
       try { out.set(Number(asset.assetId), await syncOne(asset, ctx)); } catch (e) { /* leave this one as is */ }
-    }
+    }));
     lastRun = Date.now();
     syncAllWithChain.cache = out;
     return out;
