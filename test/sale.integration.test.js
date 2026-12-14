@@ -101,9 +101,11 @@ before(async () => {
   c = { registry, token, musd, market, sale, valuation };
 
   // Owner keeps 400; A 200, B 150, C 150, D 100.
-  for (const [k, n] of [["holderA", 200n], ["holderB", 150n], ["holderC", 150n], ["holderD", 100n]]) {
+  for (const [k, n] of [["holderA", 200n], ["holderB", 150n], ["holderD", 100n]]) {
     await (await token.connect(wallets.issuer).safeTransferFrom(wallets.issuer.address, wallets[k].address, 1, n, "0x")).wait();
   }
+  // C gets tokens only by batch transfer: the sale payout must find such holders too.
+  await (await token.connect(wallets.issuer).safeBatchTransferFrom(wallets.issuer.address, wallets.holderC.address, [1], [150n], "0x")).wait();
   for (const k of ["holderA", "buyer"]) await (await musd.mint(wallets[k].address, 100_000_000n * ONE)).wait();
 
   contractsFile = path.join(os.tmpdir(), `sale-test-contracts-${process.pid}.json`);
@@ -342,8 +344,11 @@ describe("Full-property sale", () => {
     assert.equal((await api("POST", `/api/sales/${offerId}/votes`, { as: "stranger", body: { support: 1, signature: await signVote("stranger", 1) } })).status, 400);
     assert.equal((await api("POST", `/api/sales/${offerId}/votes`, { as: "holderB", body: { support: 1, signature: await signVote("holderC", 1) } })).status, 403);
 
+    // Selling the whole property needs 75% of ALL tokens (Companies Act No. 7 of 2007, s.143): owner 360 + A 240 + B 150 = 750.
+    assert.equal((await api("POST", `/api/sales/${offerId}/votes`, { as: "holderB", body: { support: 1, signature: await signVote("holderB", 1) } })).status, 201);
+
     const detail = await api("GET", `/api/sales/${offerId}?address=${wallets.holderA.address}`);
-    assert.equal(detail.body.data.pendingSignedVotes, 3);
+    assert.equal(detail.body.data.pendingSignedVotes, 4);
     assert.equal(detail.body.viewer.votingWeight, 240);
     assert.equal(detail.body.viewer.signedVote.support, 1);
   });
@@ -351,17 +356,17 @@ describe("Full-property sale", () => {
   it("the platform submits all pending votes in one transaction", async () => {
     const res = await api("POST", `/api/sales/${offerId}/relay-votes`, { as: "admin" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
-    assert.equal(res.body.relayed, 3);
-    assert.equal(res.body.counted, 3);
+    assert.equal(res.body.relayed, 4);
+    assert.equal(res.body.counted, 4);
     assert.equal(res.body.txHashes.length, 1);
 
     const offer = (await api("GET", `/api/sales/${offerId}`)).body.data;
-    assert.equal(offer.yesVotes, 600); // owner 360 + A 240
+    assert.equal(offer.yesVotes, 750); // owner 360 + A 240 + B 150
     assert.equal(offer.noVotes, 100);
     assert.equal(offer.pendingSignedVotes, 0);
   });
 
-  it("finalizes as Approved once yes votes pass half of ALL tokens", async () => {
+  it("finalizes as Approved once yes votes reach 75% of ALL tokens", async () => {
     const res = await api("POST", `/api/sales/${offerId}/finalize`, { as: "admin" });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.status, "Approved");

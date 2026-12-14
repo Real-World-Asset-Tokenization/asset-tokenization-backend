@@ -44,6 +44,12 @@ const METHOD_OPERATION = {
   fundDistributionRound: "DistributionFunding",
 };
 
+// Governance shares method names with property sales (castVote), so it is named by contract.
+const GOVERNANCE_OPERATION = {
+  createProposal: "GovernanceProposal", castVote: "GovernanceVote",
+  castVotesBySig: "GovernanceVoteRelay", finalizeProposal: "GovernanceFinalize",
+};
+
 const sameAddress = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
 
 /** Everything needed to decode and classify transactions against the current deployment. */
@@ -109,6 +115,8 @@ export async function classify(tx, receipt, ctx) {
   try {
     if (assetId == null && entry.name === "PropertySale" && parsed.args?.offerId !== undefined) {
       assetId = Number((await entry.contract.getOffer(parsed.args.offerId)).assetId);
+    } else if (assetId == null && entry.name === "AssetGovernance" && parsed.args?.proposalId !== undefined) {
+      assetId = Number((await entry.contract.getProposal(parsed.args.proposalId)).assetId);
     } else if (assetId == null && entry.name === "ProfitDistribution" && parsed.args?.roundId !== undefined) {
       assetId = Number((await entry.contract.getRound(parsed.args.roundId)).assetId);
     }
@@ -142,7 +150,7 @@ export async function classify(tx, receipt, ctx) {
   return {
     txHash: receipt.hash,
     blockNumber: receipt.blockNumber,
-    operationType: METHOD_OPERATION[method] || "AdminOperation",
+    operationType: (entry.name === "AssetGovernance" ? GOVERNANCE_OPERATION[method] : METHOD_OPERATION[method]) || "AdminOperation",
     stage,
     contractName: entry.name,
     contractMethod: method,

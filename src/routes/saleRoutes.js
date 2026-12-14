@@ -9,12 +9,14 @@ import { requireDatabase } from "../middleware/requireDatabase.js";
 import { loadChain, VOTE_TYPES, saleDomain } from "../services/chainContracts.js";
 import { hashLeaf, MerkleTreeEngine } from "../services/MerkleDistributionService.js";
 import gasAnalyticsService from "../services/GasAnalyticsService.js";
+import { snapshotHolders, syncSaleNotifications } from "../services/saleNotificationService.js";
 
 const router = express.Router();
 router.use(requireDatabase);
 
 const STATUS = ["None", "Pending", "Voting", "Approved", "Rejected", "Settled", "Cancelled"];
 const RELAY_BATCH = 100;
+const DELIVER_BATCH = 50;
 
 const sameAddress = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
 const wrap = (handler) => async (req, res) => {
@@ -32,18 +34,27 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 
 async function describeOffer(chain, offer) {
   const assetId = Number(offer.assetId);
-  const assetDoc = await Asset.findOne({ $or: [{ blockchainAssetId: assetId }, { assetId }] });
-  const totalShares = Number(await chain.assetToken.totalShares(assetId));
-  const [pendingVotes, pendingYes] = await Promise.all([
+  // The lookups do not depend on each other, so run them together.
+  const [assetDoc, totalSharesRaw, buyerUser, tokensDelivered, pendingVotes, pendingYes] = await Promise.all([
+    Asset.findOne({ $or: [{ blockchainAssetId: assetId }, { assetId }] }),
+    chain.assetToken.totalShares(assetId),
+    User.findOne({ walletAddress: String(offer.buyer).toLowerCase() }).select("name").lean(),
+    typeof chain.sale.tokensDelivered === "function"
+      ? chain.sale.tokensDelivered(Number(offer.offerId)).catch(() => false)
+      : false,
     SaleVote.countDocuments({ offerId: Number(offer.offerId), relayed: false }),
     SaleVote.countDocuments({ offerId: Number(offer.offerId), relayed: false, support: 1 }),
   ]);
+  const totalShares = Number(totalSharesRaw);
   return {
     offerId: Number(offer.offerId),
     assetId,
     assetName: assetDoc?.name || assetDoc?.assetName || `Asset #${assetId}`,
     location: assetDoc?.location || "",
+    imageUrl: assetDoc?.images?.[0]?.url || assetDoc?.imageUrl || "",
     buyer: offer.buyer,
+    buyerName: buyerUser?.name || "",
+    tokensDelivered,
     price: Number(ethers.formatUnits(offer.price, 6)),
     priceBase: offer.price.toString(),
     status: Number(offer.status),
@@ -60,13 +71,22 @@ async function describeOffer(chain, offer) {
   };
 }
 
+/** Saves the messages for an offer's new stage (never fails the request it runs inside). */
+async function notifyOffer(chain, offerId) {
+  try {
+    await syncSaleNotifications(chain, [await describeOffer(chain, await chain.sale.getOffer(offerId))]);
+  } catch (err) {
+    console.error("[sale notifications] could not read the offer:", err.message);
+  }
+}
+
 /** GET /api/sales: every property sale offer on the chain. */
 router.get("/", wrap(async (req, res, chain) => {
   const next = Number(await chain.sale.nextOfferId());
-  const data = [];
-  for (let id = 1; id < next; id++) {
-    data.push(await describeOffer(chain, await chain.sale.getOffer(id)));
-  }
+  const ids = Array.from({ length: Math.max(next - 1, 0) }, (_, i) => i + 1);
+  const data = await Promise.all(ids.map(async (id) => describeOffer(chain, await chain.sale.getOffer(id))));
+  // Clients refresh this list regularly, so stage changes made directly on-chain are noticed here too.
+  await syncSaleNotifications(chain, data);
   res.json({ success: true, count: data.length, data: data.reverse() });
 }));
 
@@ -80,15 +100,18 @@ router.get("/:offerId", wrap(async (req, res, chain) => {
   const address = req.query.address;
   let viewer = null;
   if (address && ethers.isAddress(address)) {
-    const [hasVoted, pending, payout, weight] = await Promise.all([
+    const [hasVoted, pending, payout, weight, heldNow] = await Promise.all([
       chain.sale.hasVoted(offerId, address),
       SaleVote.findOne({ offerId, voter: address.toLowerCase() }).lean(),
       SalePayout.findOne({ offerId, claimant: address.toLowerCase() }).lean(),
       Number(offer.snapshotId) > 0 ? chain.assetToken.balanceOfAtSnapshot(address, offer.assetId, offer.snapshotId) : 0n,
+      chain.assetToken.balanceOf(address, offer.assetId),
     ]);
     const hasClaimed = payout ? await chain.sale.hasClaimed(offerId, address) : false;
     viewer = {
       votingWeight: Number(weight),
+      // Live token balance: before voting opens this is what the holder's voting power will be.
+      currentBalance: Number(heldNow),
       hasVotedOnChain: hasVoted,
       signedVote: pending ? { support: pending.support, relayed: pending.relayed } : null,
       payout: payout ? { amount: Number(ethers.formatUnits(payout.amount, 6)), claimed: hasClaimed } : null,
@@ -159,14 +182,15 @@ router.post("/:offerId/open", ...adminOnly, adminAction(async (req, res, chain) 
   const receipt = await (await chain.sale.openVoting(offerId)).wait();
   const offer = await chain.sale.getOffer(offerId);
   await gasAnalyticsService.recordPlatformReceipt(receipt, "SaleAdmin", { assetId: Number(offer.assetId) });
+  await notifyOffer(chain, offerId);
   res.json({ success: true, txHash: receipt.hash });
 }));
 
-router.post("/:offerId/relay-votes", ...adminOnly, adminAction(async (req, res, chain) => {
-  const offerId = Number(req.params.offerId);
+/** Submits every waiting signed vote for an offer in batches; the platform pays the gas, not the voters. */
+async function relayPendingVotes(chain, offerId) {
   const offer = await chain.sale.getOffer(offerId);
   const pending = await SaleVote.find({ offerId, relayed: false }).sort({ createdAt: 1 });
-  if (!pending.length) return res.json({ success: true, relayed: 0, counted: 0, message: "No pending signed votes" });
+  if (!pending.length) return { relayed: 0, counted: 0, message: "No pending signed votes" };
 
   let counted = 0;
   let gasUsed = 0n;
@@ -182,15 +206,24 @@ router.post("/:offerId/relay-votes", ...adminOnly, adminAction(async (req, res, 
     gasUsed += receipt.gasUsed;
     txHashes.push(receipt.hash);
   }
-  res.json({ success: true, relayed: pending.length, counted, gasUsed: gasUsed.toString(), txHashes });
+  return { relayed: pending.length, counted, gasUsed: gasUsed.toString(), txHashes };
+}
+
+router.post("/:offerId/relay-votes", ...adminOnly, adminAction(async (req, res, chain) => {
+  res.json({ success: true, ...(await relayPendingVotes(chain, Number(req.params.offerId))) });
 }));
 
 router.post("/:offerId/finalize", ...adminOnly, adminAction(async (req, res, chain) => {
   const offerId = Number(req.params.offerId);
   const offer = await chain.sale.getOffer(offerId);
+  // Count any votes holders signed for free before closing the vote, so no signed vote is left out.
+  if (Number(offer.status) === 2 && Number(offer.votingEndsAt) >= Math.floor(Date.now() / 1000)) {
+    await relayPendingVotes(chain, offerId);
+  }
   const receipt = await (await chain.sale.finalize(offerId)).wait();
   await gasAnalyticsService.recordPlatformReceipt(receipt, "SaleAdmin", { assetId: Number(offer.assetId) });
   const after = await chain.sale.getOffer(offerId);
+  await notifyOffer(chain, offerId);
   res.json({ success: true, txHash: receipt.hash, status: STATUS[Number(after.status)] });
 }));
 
@@ -205,20 +238,10 @@ router.post("/:offerId/confirm", ...adminOnly, adminAction(async (req, res, chai
   if (Number(offer.status) !== 3) throw fail(400, "Only an approved offer can be confirmed");
 
   const assetId = offer.assetId;
-  const logs = await chain.assetToken.queryFilter(chain.assetToken.filters.TransferSingle(), 0);
-  const candidates = new Set();
-  for (const log of logs) {
-    if (log.args.id === assetId && log.args.to !== ethers.ZeroAddress) candidates.add(log.args.to);
-  }
-
+  // Everyone who held tokens at the snapshot (largest first); both kinds of token transfer are searched.
   const supply = await chain.assetToken.totalShares(assetId);
-  const holders = [];
-  for (const address of candidates) {
-    const balance = await chain.assetToken.balanceOfAtSnapshot(address, assetId, offer.snapshotId);
-    if (balance > 0n) holders.push({ address, balance });
-  }
+  const holders = await snapshotHolders(chain, offer);
   if (!holders.length) throw fail(400, "No token holders found at the snapshot");
-  holders.sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : 0));
 
   const payouts = holders.map((h) => (offer.price * h.balance) / supply);
   const distributed = payouts.reduce((a, b) => a + b, 0n);
@@ -241,7 +264,44 @@ router.post("/:offerId/confirm", ...adminOnly, adminAction(async (req, res, chai
       proof: tree.getProof(i),
     }))
   );
-  res.json({ success: true, txHash: receipt.hash, holders: holders.length, merkleRoot: tree.getRoot() });
+  await notifyOffer(chain, offerId); // "confirmed" reaches everyone before the tokens move
+  // The sale is confirmed, so the buyer gets the tokens now; holders claim their profit separately.
+  let delivery = null;
+  let deliveryError = null;
+  try { delivery = await deliverTokens(chain, offerId); } catch (err) { deliveryError = err.message; }
+  await notifyOffer(chain, offerId);
+  res.json({ success: true, txHash: receipt.hash, holders: holders.length, merkleRoot: tree.getRoot(), delivery, deliveryError });
+}));
+
+/**
+ * Moves every holder's tokens to the buyer. It does not wait for payouts: the buyer's price is already locked
+ * in the contract and each holder's payout is fixed by the published Merkle root, so holders claim their profit
+ * separately, whenever they like. The holder list is everyone who was given a payout.
+ */
+async function deliverTokens(chain, offerId) {
+  if (typeof chain.sale.transferTokensToBuyer !== "function") {
+    throw fail(400, "The deployed sale contract cannot deliver tokens yet. Redeploy the updated contracts first.");
+  }
+  const offer = await chain.sale.getOffer(offerId);
+  if (Number(offer.status) !== 5) throw fail(400, "Only a settled sale can deliver tokens");
+
+  const rows = await SalePayout.find({ offerId }).lean();
+  const holders = rows.map((r) => ethers.getAddress(r.claimant));
+  if (!holders.length) throw fail(400, "No holders recorded for this sale");
+
+  const txHashes = [];
+  for (let i = 0; i < holders.length; i += DELIVER_BATCH) {
+    const receipt = await (await chain.sale.transferTokensToBuyer(offerId, holders.slice(i, i + DELIVER_BATCH))).wait();
+    await gasAnalyticsService.recordPlatformReceipt(receipt, "SaleAdmin", { assetId: Number(offer.assetId) });
+    txHashes.push(receipt.hash);
+  }
+  return { delivered: await chain.sale.tokensDelivered(offerId), holders: holders.length, txHashes };
+}
+
+router.post("/:offerId/deliver", ...adminOnly, adminAction(async (req, res, chain) => {
+  const result = await deliverTokens(chain, Number(req.params.offerId));
+  await notifyOffer(chain, Number(req.params.offerId));
+  res.json({ success: true, ...result });
 }));
 
 router.post("/:offerId/cancel", ...adminOnly, adminAction(async (req, res, chain) => {
@@ -249,6 +309,7 @@ router.post("/:offerId/cancel", ...adminOnly, adminAction(async (req, res, chain
   const offer = await chain.sale.getOffer(offerId);
   const receipt = await (await chain.sale.cancelOffer(offerId)).wait();
   await gasAnalyticsService.recordPlatformReceipt(receipt, "SaleAdmin", { assetId: Number(offer.assetId) });
+  await notifyOffer(chain, offerId);
   res.json({ success: true, txHash: receipt.hash });
 }));
 

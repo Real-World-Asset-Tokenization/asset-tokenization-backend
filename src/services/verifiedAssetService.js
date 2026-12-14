@@ -46,11 +46,23 @@ export class VerifiedAssetService {
         matches.push(record);
       }
     }
-    if (matches.length > 1) {
+    // Retried registrations can leave duplicate pending copies. Prefer the copy the
+    // database already points at, then the most advanced one (tokenized > approved).
+    let pool = matches;
+    if (pool.length > 1 && asset.blockchainAssetId != null) {
+      const linked = pool.filter((m) => Number(m.assetId) === Number(asset.blockchainAssetId));
+      if (linked.length === 1) pool = linked;
+    }
+    if (pool.length > 1) {
+      const top = Math.max(...pool.map((m) => Number(m.status)));
+      const best = pool.filter((m) => Number(m.status) === top);
+      if (best.length === 1) pool = best;
+    }
+    if (pool.length > 1) {
       throw new Error("Multiple registry assets match this deed. Reconcile the registration before tokenizing.");
     }
-    if (!matches.length) return null;
-    const record = matches[0];
+    if (!pool.length) return null;
+    const record = pool[0];
     await Asset.findOneAndUpdate(
       { assetId: Number(asset.assetId) },
       { $set: { blockchainAssetId: Number(record.assetId) } }
