@@ -2,3 +2,6 @@ node_modules
 .env
 uploads
 npm-debug.log*
+
+# DB backups (contain password hashes)
+backups/

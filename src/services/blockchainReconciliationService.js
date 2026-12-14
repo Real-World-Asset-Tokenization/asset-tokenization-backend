@@ -196,8 +196,7 @@ export class BlockchainReconciliationService {
     const registry = this.getAssetRegistryContract();
     const assetToken = this.getAssetTokenContract();
 
-    const record = await registry.getAsset(assetId);
-    const isTokenized = await assetToken.isTokenized(assetId);
+    const [record, isTokenized] = await Promise.all([registry.getAsset(assetId), assetToken.isTokenized(assetId)]);
 
     const statusMap = ["Pending", "Approved", "Tokenized", "Rejected"];
 

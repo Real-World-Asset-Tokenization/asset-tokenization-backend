@@ -2,6 +2,7 @@ import { ethers } from "ethers";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { queryEvents } from "../queryEvents.js";
 
 // Reads valuation state from the chain and publishes approved valuations through
 // AssetValuationRegistry. The chain is the source of truth for the official value.
@@ -97,7 +98,7 @@ export async function getOnChainHistory(assetId) {
   const c = load();
   const [records, events] = await Promise.all([
     c.valuation.getHistory(assetId),
-    c.valuation.queryFilter(c.valuation.filters.ValuationPublished(assetId)),
+    queryEvents(c.valuation, c.valuation.filters.ValuationPublished(assetId)),
   ]);
   const byVersion = new Map(events.map((e) => [Number(e.args.version), e]));
   return records.map((r) => {
@@ -145,7 +146,13 @@ export async function publishValuation({ assetId, version, valuation, effectiveD
 export async function lastTrade(assetId) {
   const c = load();
   if (!c.marketplace) return null;
-  const events = await c.marketplace.queryFilter(c.marketplace.filters.ListingPurchased());
+  // A trade is either a normal listing or a signed sell offer; both carry the same price fields.
+  const events = (await Promise.all([
+    queryEvents(c.marketplace, c.marketplace.filters.ListingPurchased()),
+    c.marketplace.interface.getEvent("SignedOrderFilled")
+      ? queryEvents(c.marketplace, c.marketplace.filters.SignedOrderFilled())
+      : [],
+  ])).flat().sort((a, b) => a.blockNumber - b.blockNumber || a.index - b.index);
   const trades = events.filter((e) => Number(e.args.assetId) === Number(assetId));
   if (!trades.length) return null;
   const t = trades[trades.length - 1];

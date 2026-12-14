@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import OwnershipEvent from "../models/OwnershipEvent.js";
+import { queryEvents, latestEventBlock } from "./queryEvents.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,18 +52,18 @@ class OwnershipIndexer {
       }
     }
 
-    const currentBlock = await this.provider.getBlockNumber();
+    const currentBlock = await latestEventBlock(this.assetTokenContract);
     const startBlock = fromBlock > 0 ? fromBlock : this.lastProcessedBlock;
 
     console.log(`[OwnershipIndexer] Indexing blocks ${startBlock} to ${currentBlock}...`);
 
     // Query TransferSingle events
     const filterSingle = this.assetTokenContract.filters.TransferSingle();
-    const singleEvents = await this.assetTokenContract.queryFilter(filterSingle, startBlock, currentBlock);
+    const singleEvents = await queryEvents(this.assetTokenContract, filterSingle, startBlock, currentBlock);
 
     // Query TransferBatch events
     const filterBatch = this.assetTokenContract.filters.TransferBatch();
-    const batchEvents = await this.assetTokenContract.queryFilter(filterBatch, startBlock, currentBlock);
+    const batchEvents = await queryEvents(this.assetTokenContract, filterBatch, startBlock, currentBlock);
 
     let indexedCount = 0;
 

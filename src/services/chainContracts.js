@@ -34,6 +34,8 @@ export function loadChain({ withSigner = false } = {}) {
       ? new ethers.Contract(data.previousTokenMarketplaces.at(-1), data.contracts.TokenMarketplace.abi, runner)
       : null,
     sale: make("PropertySale"),
+    // Optional so that sales and orders still work on a deployment without governance.
+    governance: data.contracts?.AssetGovernance ? make("AssetGovernance") : null,
     assetToken: make("AssetToken"),
     paymentToken: make("MockPaymentToken"),
     destroy: () => provider.destroy?.(),
@@ -72,6 +74,20 @@ export const VOTE_TYPES = {
     { name: "support", type: "uint8" },
   ],
 };
+
+export const GOVERNANCE_VOTE_TYPES = {
+  Vote: [
+    { name: "proposalId", type: "uint256" },
+    { name: "support", type: "uint8" },
+  ],
+};
+
+export const governanceDomain = (chain) => ({
+  name: "AssetGovernance",
+  version: "1",
+  chainId: chain.chainId,
+  verifyingContract: chain.addresses.AssetGovernance,
+});
 
 export const marketplaceDomain = (chain) => ({
   name: "TokenMarketplace",
