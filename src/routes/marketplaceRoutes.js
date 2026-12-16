@@ -41,6 +41,7 @@ router.get("/assets", (req, res, next) => req.query.mine === "true" ? protect(re
           propertyType: asset.propertyType,
           location: asset.location,
           description: asset.description,
+          landSize: asset.landSize ?? null,
           imageUrl: asset.imageUrl,
           totalShares: record?.approvedTokenSupply ?? asset.totalShares,
         };
