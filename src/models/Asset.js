@@ -89,6 +89,13 @@ const assetSchema = new mongoose.Schema({
     default: "",
   },
 
+  // Land extent in perches (Sri Lankan customary unit)
+  landSize: {
+    type: Number,
+    min: 0,
+    default: null,
+  },
+
   // Multiple asset images (up to 5)
   images: [{
     url: String,

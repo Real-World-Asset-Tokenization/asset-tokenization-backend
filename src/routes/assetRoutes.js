@@ -116,6 +116,11 @@ const assetValidation = [
     .trim()
     .notEmpty()
     .withMessage("Location is required"),
+
+  body("landSize")
+    .optional()
+    .isFloat({ min: 0 })
+    .withMessage("Land size must be a non-negative number"),
 ];
 
 // ==========================================
