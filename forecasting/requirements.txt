@@ -1,0 +1,7 @@
+﻿# Inference-only dependencies for the land price forecast.
+# Pinned: the .joblib model must be loaded with the same scikit-learn it was saved with.
+# Install into forecasting/.venv, NOT into the global Python or the ai-service environment.
+numpy==2.5.1
+pandas==3.0.5
+scikit-learn==1.9.0
+joblib>=1.3

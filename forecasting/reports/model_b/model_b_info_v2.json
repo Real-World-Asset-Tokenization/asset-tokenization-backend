@@ -1,0 +1,8 @@
+{
+  "chosen_model": "Drift",
+  "last_period": "2026-H1",
+  "last_lvi": 271.6,
+  "base_lvi": 256.4,
+  "drift_step_per_half_year": 9.533333333333335,
+  "error_pct_per_half_year": 1.56
+}

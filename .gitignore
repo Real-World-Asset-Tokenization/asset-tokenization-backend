@@ -5,3 +5,7 @@ npm-debug.log*
 
 # DB backups (contain password hashes)
 backups/
+
+# Forecasting model virtualenv
+forecasting/.venv
+forecasting/__pycache__
