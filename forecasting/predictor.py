@@ -43,6 +43,9 @@ class Predictor:
         table = df.groupby("Address")[area_features].first()
         table.index = table.index.str.lower()
         self.area_table = table
+        # Land sizes seen in training (perches); used to warn about extrapolation
+        self.perches_range = [float(df["Land_size(Perches)"].min()),
+                              float(df["Land_size(Perches)"].max())]
 
         # Part B: LVI values (actual up to 2026-H1, forecast after that)
         self.lvi_forecast = pd.read_csv(REPORT_DIR / "model_b" / "model_b_lvi_forecast_v2.csv")
@@ -114,3 +117,20 @@ class Predictor:
             "total_high": round(high * perches),
         }
 
+
+    def predict_series(self, area, perches, land_type, model_name=DEFAULT_MODEL):
+        """All forecast periods for one land (Part A is computed once)."""
+        base = self.predict_base(area, perches, land_type, model_name)
+        out = []
+        for period in FORECAST_PERIODS:
+            year, half = int(period[:4]), int(period[-1])
+            g = self.lvi_growth(year, half)
+            low, mid, high = (base * g["growth_low"], base * g["growth_mid"], base * g["growth_high"])
+            out.append({
+                "period": period, "type": g["type"],
+                "price_per_perch_low": round(low), "price_per_perch_mid": round(mid),
+                "price_per_perch_high": round(high),
+                "total_low": round(low * perches), "total_mid": round(mid * perches),
+                "total_high": round(high * perches),
+            })
+        return {"base_price_2025H1": round(base), "model": model_name, "series": out}

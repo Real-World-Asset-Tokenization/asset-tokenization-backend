@@ -29,9 +29,13 @@ def main():
                 data = predictor.predict_price(
                     req["area"], float(req["perches"]), req["land_type"],
                     int(req["year"]), int(req["half"]))
+            elif op == "series":
+                data = predictor.predict_series(
+                    req["area"], float(req["perches"]), req["land_type"])
             elif op == "meta":
                 data = {"areas": predictor.areas, "land_types": LAND_TYPES,
-                        "periods": FORECAST_PERIODS, "lvi_info": predictor.b_info}
+                        "periods": FORECAST_PERIODS, "lvi_info": predictor.b_info,
+                        "perches_range": predictor.perches_range}
             elif op == "ping":
                 data = "pong"
             else:
@@ -44,3 +48,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

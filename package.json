@@ -11,7 +11,8 @@
     "valuation:grant": "node src/scripts/grantValuationPermission.js",
     "test:sale": "node --test test/sale.integration.test.js",
     "test:governance": "node --test test/governance.integration.test.js",
-    "test:valuation": "node --test test/valuation.integration.test.js"
+    "test:valuation": "node --test test/valuation.integration.test.js",
+    "test:forecast": "node --test test/forecast.test.js"
   },
   "dependencies": {
     "axios": "^1.20.0",

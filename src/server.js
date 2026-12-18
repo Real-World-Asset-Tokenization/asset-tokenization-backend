@@ -25,6 +25,7 @@ import notificationRoutes from "./routes/notificationRoutes.js";
 import governanceRoutes from "./routes/governanceRoutes.js";
 import recommendationRoutes from "./routes/recommendationRoutes.js";
 import ledgerRoutes from "./routes/ledgerRoutes.js";
+import forecastRoutes from "./routes/forecastRoutes.js";
 
 import { pipelineVerify } from "./controllers/kycController.js";
 import { protect } from "./middleware/auth.js";
@@ -124,6 +125,9 @@ app.use("/api/valuations", valuationRoutes);
 
 // Land-match recommendations. Does not read KYC or asset records.
 app.use("/api/recommendations", recommendationRoutes);
+
+// Land price forecasting for Colombo District lands (runs inside this backend, no extra port)
+app.use("/api/forecast", forecastRoutes);
 
 // AI document verification pipeline
 app.post("/api/pipeline/verify", protect, requireDatabase, pipelineVerify);
