@@ -18,6 +18,7 @@ const MODEL_ROOT = path.resolve(
 
 const PREDICT_SCRIPT = path.join(MODEL_ROOT, "ml", "serve", "predict_match.py");
 const SCORE_DEMO_SCRIPT = path.join(MODEL_ROOT, "ml", "serve", "score_demo.py");
+const WORKER_SCRIPT = path.join(MODEL_ROOT, "ml", "serve", "worker.py");
 
 const LOCATIONS = new Set(["colombo", "other_urban", "suburban_rural"]);
 const TYPES = new Set(["residential", "commercial", "land"]);
@@ -146,8 +147,137 @@ export function readProfile(body) {
   };
 }
 
+let workerChild = null;
+let workerReadyPromise = null;
+let workerBuffer = "";
+let nextReqId = 1;
+const pendingWorkerReqs = new Map();
+
+function resetWorker(reason) {
+  for (const [, entry] of pendingWorkerReqs) {
+    clearTimeout(entry.timer);
+    entry.reject(new Error(reason || "Model worker stopped."));
+  }
+  pendingWorkerReqs.clear();
+  workerChild = null;
+  workerReadyPromise = null;
+  workerBuffer = "";
+}
+
+function ensureWorker() {
+  if (workerReadyPromise && workerChild && !workerChild.killed) {
+    return workerReadyPromise;
+  }
+  if (!fs.existsSync(WORKER_SCRIPT)) {
+    return Promise.reject(new Error("Worker script missing"));
+  }
+
+  const python = resolvePython();
+  const child = spawn(python, [WORKER_SCRIPT], {
+    cwd: MODEL_ROOT,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+  });
+  workerChild = child;
+  workerBuffer = "";
+
+  child.stderr.on("data", (chunk) => {
+    const text = chunk.toString().trim();
+    if (text) console.warn("[ml-worker]", text);
+  });
+
+  workerReadyPromise = new Promise((resolve, reject) => {
+    let settled = false;
+    const bootTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { child.kill(); } catch {}
+        resetWorker("Model worker boot timed out");
+        reject(new Error("Model worker boot timed out"));
+      }
+    }, 60000);
+
+    child.stdout.on("data", (chunk) => {
+      workerBuffer += chunk.toString();
+      let idx;
+      while ((idx = workerBuffer.indexOf("\n")) !== -1) {
+        const line = workerBuffer.slice(0, idx).trim();
+        workerBuffer = workerBuffer.slice(idx + 1);
+        if (!line) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg.ready && !settled) {
+          settled = true;
+          clearTimeout(bootTimer);
+          resolve();
+          continue;
+        }
+        if (msg.id != null && pendingWorkerReqs.has(msg.id)) {
+          const entry = pendingWorkerReqs.get(msg.id);
+          pendingWorkerReqs.delete(msg.id);
+          clearTimeout(entry.timer);
+          if (msg.ok) entry.resolve(msg.data);
+          else {
+            const err = new Error(msg.error || "The land-match model failed.");
+            err.status = 500;
+            entry.reject(err);
+          }
+        }
+      }
+    });
+
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(bootTimer);
+        reject(err);
+      }
+      resetWorker(err.message);
+    });
+
+    child.on("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(bootTimer);
+        reject(new Error(`Model worker exited with code ${code}`));
+      }
+      resetWorker(`Model worker exited with code ${code}`);
+    });
+  });
+
+  return workerReadyPromise;
+}
+
+async function runModelTask(task, fallbackScript, payload) {
+  try {
+    await ensureWorker();
+    const id = nextReqId++;
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingWorkerReqs.delete(id);
+        const error = new Error("The land-match model took too long.");
+        error.status = 504;
+        reject(error);
+      }, 60000);
+      pendingWorkerReqs.set(id, { resolve, reject, timer });
+      workerChild.stdin.write(JSON.stringify({ id, task, payload }) + "\n");
+    });
+  } catch {
+    return runPythonJson(fallbackScript, payload);
+  }
+}
+
+export function warmRecommendationWorker() {
+  ensureWorker().catch((err) => {
+    console.warn("[ml-worker] Warm-up skipped:", err.message);
+  });
+}
+
 export async function scoreProfile(profile) {
-  return runPythonJson(PREDICT_SCRIPT, {
+  return runModelTask("score_market", PREDICT_SCRIPT, {
     budgetLkr: profile.budgetLkr,
     locPref: profile.locPref,
     typePref: profile.typePref,
@@ -318,12 +448,17 @@ function computeRiskClass(asset, prop) {
 }
 
 async function loadEligibleTokenizedProperties() {
-  // Reconcile DB state with chain when Hardhat RPC is reachable, but do not fail if RPC is offline.
-  await syncAllWithChain().catch(() => {});
+  const tStart = Date.now();
+  // Reconcile DB state with chain when Hardhat RPC is reachable quickly; cap wait so slow/external RPCs never stall AI Match.
+  await Promise.race([
+    syncAllWithChain().catch(() => {}),
+    new Promise((resolve) => setTimeout(resolve, 800)),
+  ]);
+  const tSync = Date.now();
 
   const nowSec = Math.floor(Date.now() / 1000);
-  const [assets, records, publishedVals, activeOrders] = await Promise.all([
-    Asset.find({}),
+  const [tokenizedAssets, records, publishedVals, activeOrders] = await Promise.all([
+    Asset.find({ status: "Tokenized" }),
     TokenizationRecord.find({ tokenizationStatus: "TOKENIZED" }),
     PropertyValuation.find({ status: "PUBLISHED" }).sort({ assetId: 1, valuationVersion: -1 }).lean().catch(() => []),
     SignedOrder.find({
@@ -331,6 +466,19 @@ async function loadEligibleTokenizedProperties() {
       $or: [{ expiry: 0 }, { expiry: { $gt: nowSec } }],
     }).lean().catch(() => []),
   ]);
+
+  const seenAssetIds = new Set(tokenizedAssets.map((a) => Number(a.assetId)));
+  const missingRecordIds = records
+    .map((r) => Number(r.assetId))
+    .filter((id) => !seenAssetIds.has(id));
+  const extraAssets = missingRecordIds.length
+    ? await Promise.all(missingRecordIds.map((id) => Asset.findOne({ assetId: id }).catch(() => null)))
+    : [];
+  const eligible = [...tokenizedAssets, ...extraAssets.filter(Boolean)];
+  const tDb = Date.now();
+  console.log(
+    `[recommendations] chainSync=${tSync - tStart}ms db=${tDb - tSync}ms eligible=${eligible.length}`
+  );
 
   const recordByAssetId = new Map(records.map((r) => [Number(r.assetId), r]));
   const latestValByAssetId = new Map();
@@ -343,10 +491,6 @@ async function loadEligibleTokenizedProperties() {
     const id = Number(ord.assetId);
     orderCountByTokenId.set(id, (orderCountByTokenId.get(id) || 0) + 1);
   }
-
-  const eligible = assets.filter(
-    (asset) => asset.status === "Tokenized" || recordByAssetId.has(Number(asset.assetId))
-  );
 
   return eligible.map((asset) => {
     const assetId = Number(asset.assetId);
@@ -430,7 +574,9 @@ export async function scoreRealTokenizedAssets(userId, overrideBody = null) {
     };
   }
 
-  const scored = await runPythonJson(SCORE_DEMO_SCRIPT, { profile, properties });
+  const tMl = Date.now();
+  const scored = await runModelTask("score_assets", SCORE_DEMO_SCRIPT, { profile, properties });
+  console.log(`[recommendations] ml=${Date.now() - tMl}ms count=${properties.length}`);
   const byId = new Map((scored.results || []).map((item) => [String(item.propertyId), item]));
 
   const enriched = properties.map((prop) => {
