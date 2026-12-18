@@ -68,7 +68,7 @@ const AssetModel = mongoose.models.Asset;
 // ==========================================
 export async function uploadAsset(req, res) {
   try {
-    const { assetName, assetType, valuation, currency, location, latitude, longitude, address } = req.body;
+    const { assetName, assetType, valuation, currency, location, latitude, longitude, address, landSize } = req.body;
     const userId = req.user.userId;
 
     const user = await User.findById(userId);
@@ -143,6 +143,14 @@ export async function uploadAsset(req, res) {
     // Use the first image as the main imageUrl for compatibility
     const mainImageUrl = images.length > 0 ? images[0].url : "";
 
+    const landSizeNum = landSize === undefined || landSize === "" ? null : Number(landSize);
+    if (landSizeNum !== null && (!Number.isFinite(landSizeNum) || landSizeNum < 0)) {
+      return res.status(400).json({
+        success: false,
+        message: "Land size must be a non-negative number",
+      });
+    }
+
     // Generate required fields with defaults
     const assetIdNumber = Date.now() % 1000000; // Simple numeric ID
     const totalSharesVal = Number(req.body.totalShares) || 1;
@@ -157,6 +165,7 @@ export async function uploadAsset(req, res) {
       assetType,
       propertyType: assetType,
       location: location || "Unknown",
+      landSize: landSizeNum,
       coordinates: {
         latitude: latitude ? Number(latitude) : null,
         longitude: longitude ? Number(longitude) : null,
@@ -199,6 +208,7 @@ export async function uploadAsset(req, res) {
         assetId: asset._id,
         assetName: asset.assetName,
         assetType: asset.assetType,
+        landSize: asset.landSize,
         valuation: asset.valuation,
         currency: asset.currency,
         verificationStatus: asset.verificationStatus,
@@ -562,6 +572,7 @@ export async function getAssetStatus(req, res) {
         assetId: asset._id,
         assetName: asset.assetName,
         assetType: asset.assetType,
+        landSize: asset.landSize ?? null,
         valuation: asset.valuation,
         currency: asset.currency,
         verificationStatus: asset.verificationStatus,
@@ -607,6 +618,7 @@ export async function getUserAssets(req, res) {
             assetName: asset.assetName || asset.name,
             symbol: asset.symbol || `RWA-${asset._id.toString().slice(-4).toUpperCase()}`,
             assetType: asset.assetType,
+            landSize: asset.landSize ?? null,
             valuation: asset.valuationLKR || asset.valuation,
             currency: asset.currency || "LKR",
             verificationStatus: asset.verificationStatus,
@@ -675,6 +687,7 @@ export async function getAllAssets(req, res) {
             assetId: asset._id,
             assetName: asset.assetName,
             assetType: asset.assetType,
+            landSize: asset.landSize ?? null,
             valuation: asset.valuation,
             currency: asset.currency,
             verificationStatus: asset.verificationStatus,
