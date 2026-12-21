@@ -24,6 +24,7 @@ import saleRoutes from "./routes/saleRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import governanceRoutes from "./routes/governanceRoutes.js";
 import recommendationRoutes from "./routes/recommendationRoutes.js";
+import { warmRecommendationWorker } from "./services/recommendationService.js";
 import ledgerRoutes from "./routes/ledgerRoutes.js";
 import forecastRoutes from "./routes/forecastRoutes.js";
 
@@ -186,6 +187,7 @@ app.use((err, req, res, next) => {
 async function startServer() {
   try {
     await connectDB();
+    warmRecommendationWorker();
 
     app.listen(PORT, () => {
       console.log("====================================================");
