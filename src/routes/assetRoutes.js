@@ -96,6 +96,10 @@ const assetValidation = [
       "equipment",
       "intellectual_property",
       "other",
+      // Property subtypes offered by the owner dashboard dropdown (stored as real_estate)
+      "commercial",
+      "villa",
+      "land",
     ])
     .withMessage("Invalid asset type"),
 
