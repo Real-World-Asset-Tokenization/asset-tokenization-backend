@@ -162,7 +162,8 @@ export async function uploadAsset(req, res) {
       ownerId: userId,
       assetName,
       name: assetName,
-      assetType,
+      // Dashboard subtypes (commercial / villa / land) are real estate; keep the chosen subtype as propertyType.
+      assetType: ["commercial", "villa", "land"].includes(assetType) ? "real_estate" : assetType,
       propertyType: assetType,
       location: location || "Unknown",
       landSize: landSizeNum,
@@ -869,22 +870,25 @@ export async function updateVerificationStatus(req, res) {
       try {
         const registered = await VerifiedAssetService.resolveRegisteredAsset(asset);
         if (!registered) {
-          return res.status(409).json({ success: false, message: "Document review is approved, but the asset is not registered on this blockchain. Register it from the owner wallet, then retry approval." });
+          // Documents are approved. The owner registers the asset from their own wallet next
+          // ("Add to blockchain"); the registry approval happens right after that registration.
+          approvalMessage = "Document review approved. The owner can now add this asset to the blockchain from their wallet.";
+        } else {
+          const chainId = Number(registered.assetId);
+          if (Number(registered.status) === 0) {
+            const registry = blockchainReconciler.getAssetRegistryContract().connect(blockchainService.signer);
+            const transaction = await registry.approveAsset(chainId);
+            await transaction.wait();
+          } else if (![1, 2].includes(Number(registered.status))) {
+            throw new Error("The registry asset is rejected and cannot be approved through this action.");
+          }
+          asset.blockchainAssetId = chainId;
+          asset.status = Number(registered.status) === 2 ? "Tokenized" : "Approved";
+          await asset.save();
+          approvalMessage = asset.status === "Tokenized"
+            ? "Document review approved. This asset is already tokenized."
+            : "Document review and blockchain approval complete. The owner can now tokenize.";
         }
-        const chainId = Number(registered.assetId);
-        if (Number(registered.status) === 0) {
-          const registry = blockchainReconciler.getAssetRegistryContract().connect(blockchainService.signer);
-          const transaction = await registry.approveAsset(chainId);
-          await transaction.wait();
-        } else if (![1, 2].includes(Number(registered.status))) {
-          throw new Error("The registry asset is rejected and cannot be approved through this action.");
-        }
-        asset.blockchainAssetId = chainId;
-        asset.status = Number(registered.status) === 2 ? "Tokenized" : "Approved";
-        await asset.save();
-        approvalMessage = asset.status === "Tokenized"
-          ? "Document review approved. This asset is already tokenized."
-          : "Document review and blockchain approval complete. The owner can now tokenize.";
       } catch (chainError) {
         return res.status(502).json({ success: false, message: "Document review was saved, but blockchain approval failed. Retry approval after fixing the chain connection or verifier permissions.", error: chainError.shortMessage || chainError.message });
       }
@@ -906,6 +910,16 @@ export async function updateVerificationStatus(req, res) {
           asset._id,
           asset.assetName || asset.name
         );
+        const assetLabel = asset.assetName || asset.name || "Your asset";
+        await notificationService.notifyOwner(
+          asset,
+          "approved",
+          `${assetLabel} was approved`,
+          approvalMessage.startsWith("Document review approved. The owner")
+            ? "Your documents passed review. Open the asset and click Add to blockchain to continue."
+            : "Your documents passed review and the asset is approved on the blockchain. You can now tokenize it.",
+          `/owner/assets/${asset._id}`
+        );
 
         console.log(`[Asset Controller] Asset owner notified, awaiting consent`);
       } catch (notificationError) {
@@ -920,6 +934,13 @@ export async function updateVerificationStatus(req, res) {
           asset._id,
           asset.assetName || asset.name,
           rejectionReason
+        );
+        await notificationService.notifyOwner(
+          asset,
+          "rejected",
+          `${asset.assetName || asset.name || "Your asset"} was not approved`,
+          rejectionReason || "The document review was not approved. Open the asset for details.",
+          `/owner/assets/${asset._id}`
         );
       } catch (notificationError) {
         console.error(`[Asset Controller] Error sending rejection notification:`, notificationError);

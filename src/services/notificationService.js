@@ -1,3 +1,5 @@
+import { Notification } from "../models/Notification.js";
+
 /**
  * Notification Service
  * Implements console-based notifications for development.
@@ -5,6 +7,20 @@
  */
 
 class NotificationService {
+  /**
+   * Leave a message for the asset owner's wallet; it shows as a banner in their account until dismissed.
+   * One message per asset and stage, so retrying an approval never sends it twice.
+   */
+  async notifyOwner(asset, stage, title, body, link) {
+    const recipient = String(asset.issuerWallet || asset.ownerAddress || "").toLowerCase();
+    if (!recipient) return;
+    try {
+      await Notification.create({ recipient, type: "asset", stage: `${stage}:${asset._id}`, title, body, link });
+    } catch (err) {
+      if (err.code !== 11000) console.error("[notify owner] could not save the message:", err.message);
+    }
+  }
+
   /**
    * Send approval notification to asset owner
    */
